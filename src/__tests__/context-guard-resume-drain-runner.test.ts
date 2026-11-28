@@ -90,6 +90,7 @@ vi.mock('../web/active-model.js', () => ({
   // file measures never runs. Same declaration as in
   // context-guard-resume-persist.test.ts, for the same reason.
   readNewestTranscriptNameFromProjectDir: () => null,
+  readLastTurnActivityMs: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'main-channels' }))
 vi.mock('../notify.js', () => ({ notifyChannel: async () => {} }))

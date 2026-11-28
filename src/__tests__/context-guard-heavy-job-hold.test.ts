@@ -130,6 +130,7 @@ vi.mock('../web/active-model.js', () => ({
   readTranscriptTailFromProjectDir: () => null,
   // fork: restart-effect measurement reads the newest transcript NAME
   readNewestTranscriptNameFromProjectDir: () => null,
+  readLastTurnActivityMs: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'marveen-channels' }))
 vi.mock('../notify.js', async () => {
