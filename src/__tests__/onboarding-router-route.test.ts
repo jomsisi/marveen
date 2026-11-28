@@ -22,7 +22,8 @@ vi.mock('../web/vault.js', async (orig) => {
   return {
     ...a,
     getSecret: (id: string) => H.vault.get(id) ?? null,
-    setSecret: (id: string, _l: string, v: string) => { H.vault.set(id, v) },
+    // fork: setSecret takes an OBJECT ({ id, label, value }) -- see hostinger-router.test.ts
+    setSecret: ({ id, value }: { id: string; label: string; value: string }) => { H.vault.set(id, value) },
     deleteSecret: (id: string) => H.vault.delete(id),
   }
 })

@@ -14,7 +14,9 @@ vi.mock('../config.js', async (orig) => {
 const vault = new Map<string, string>()
 vi.mock('../web/vault.js', () => ({
   getSecret: (id: string) => vault.get(id) ?? null,
-  setSecret: (id: string, _label: string, value: string) => { vault.set(id, value) },
+  // fork: setSecret takes an OBJECT ({ id, label, value }); a positional fake stores nothing
+  // under the key, and the test then reads undefined back from the vault instead of the key.
+  setSecret: ({ id, value }: { id: string; label: string; value: string }) => { vault.set(id, value) },
   deleteSecret: (id: string) => vault.delete(id),
 }))
 
