@@ -57,6 +57,8 @@ import {
   expandBraces,
   expandHome,
   globMatchesName,
+  isDashApiProseSink,
+  isPipeSink,
   isReadOnlyFsCommand,
   laterRuns,
   nameForms,
@@ -68,10 +70,17 @@ import {
   shellSegments,
   shellWords,
   splitSegments,
+  sqliteReadonlyQuery,
   underKey,
 } from '../self-pace-gate.mjs'
 import { claudeInvocations } from './child-claude-channel-guard.mjs'
 import { mcpFileTargets } from './mcp-file-targets.mjs'
+
+// SQLGLOBARG1124 (2): the predicate now lives in self-pace-gate.mjs (the engine), because the SAME rule is
+// read in TWO places -- here and in the protected-store glob check there -- and this round measured what two
+// implementations of one rule cost: #6 narrowed this one, the other kept denying, and only the MESSAGE changed.
+// Re-exported so importers (and the SQLGLOBARG1124 test) keep their path to it.
+export { sqliteReadonlyQuery }
 
 // The install this gate guards: scripts/hooks/ -> scripts/ -> root.
 export const INSTALL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -679,8 +688,9 @@ export function reShellText(cmd, root = INSTALL_ROOT) {
 // left as it is: whether a quoted one may skip a noBareGlob entry stays the #2514 rule (bareGlobQuoted, the caller's
 // own project dir only); this literal reading is for the other glob words (`/**`, `*/`, `x[0]`) of quoted code and data.
 const GLOB_CHARS_G = /[*?[{]/g
-const literalWords = (span) => span.replace(/[^\s;&|<>()'"`=,:{}]+/g, (tok) => (/^(?:\.\/)*[*?]+$/.test(tok) ? tok : tok.replace(GLOB_CHARS_G, '_')))
-export function literalQuotedGlobs(text) {
+const literalWords = (span, opts = {}) => span.replace(/[^\s;&|<>()'"`=,:{}]+/g,
+  (tok) => (opts.bareGlobs !== true && /^(?:\.\/)*[*?]+$/.test(tok) ? tok : tok.replace(GLOB_CHARS_G, '_')))
+export function literalQuotedGlobs(text, opts = {}) {
   const s = String(text ?? '')
   let out = ''
   for (let i = 0; i < s.length; i++) {
@@ -690,7 +700,7 @@ export function literalQuotedGlobs(text) {
       let j = c === '$' ? i + 2 : i + 1
       while (j < s.length && s[j] !== "'") j += c === '$' && s[j] === '\\' ? 2 : 1
       if (j >= s.length) return s
-      out += literalWords(s.slice(i, j + 1))
+      out += literalWords(s.slice(i, j + 1), opts)
       i = j
       continue
     }
@@ -700,7 +710,7 @@ export function literalQuotedGlobs(text) {
       if (j >= s.length) return s
       const span = s.slice(i, j + 1)
       if (/\$\(|`/.test(span)) return s
-      out += literalWords(span)
+      out += literalWords(span, opts)
       i = j
       continue
     }
@@ -2047,8 +2057,28 @@ export function installFileDeny(command, opts = {}) {
     // EOF; chmod +x x.sh && ./x.sh` runs the body as shell code, its globs expand): then both stay strict.
     const runsWritten = !!words && laterRuns(segs, segs.indexOf(seg), words.redirects.map((t) => t.value).filter((v) => v !== '/dev/null'))
     const literal = !ctx.reShell && !runsWritten
+    // SQLGLOBARG1124: in a read-only sqlite3 query the quoted bare glob is SQL syntax too -- but NOT when the cwd is
+    // itself inside a protected directory (another worker's home, a .claude tree). There every non-reading command is
+    // denied and that deny does not rest on a glob: taking the glob away would remove the only hit and open the case.
+    // Measured: the existing worker-config test (`cd ~/.marveen-worker && sqlite3 -readonly /x/y.db "SELECT count(*)
+    // FROM t"`) went green on the first version of this fix, which is exactly the regression it exists to catch.
+    // ...and only in the INSTALL tree, at a directory that merely CONTAINS protected paths. Two limits, both on
+    // purpose. (1) 'exact'/'under' means the cwd IS a protected directory or sits below one; there every non-reading
+    // command is denied and that deny must not rest on a glob. (2) Outside the install tree -- another worker's HOME,
+    // say -- a sub-agent has no business reading anyway, and the existing worker-config assertion encodes that
+    // broader intent, so the shape stays denied there. The measured false positive is the install root itself, which
+    // is the cwd CLAUDE.md's own recipe implies (its db path is relative).
+    const sqlCwdOk = (c) => {
+      if (!c) return true
+      const k = pathKey(c)
+      const { rootKey } = installTargets(ctx.root, ctx.subAgent, ctx.projectDir, ctx.configDir)
+      if (!sameKey(k, rootKey) && !underKey(k, rootKey)) return false
+      return !['exact', 'under', 'unresolved'].includes(classifyWord('.', { ...ctx, cwd: c }))
+    }
+    const sqlGlobs = !!words && sqliteReadonlyQuery(words, commandName(words))
+      && sqlCwdOk(ctx.cwd) && sqlCwdOk(ctx.altCwd)
     const bodies = literal ? seg.bodies.map(literalHeredocBody) : seg.bodies
-    const ownText = literal ? literalQuotedGlobs(own) : own
+    const ownText = literal ? literalQuotedGlobs(own, { bareGlobs: sqlGlobs }) : own
     const view = { ...seg, own, bodies, text: [ownText, ...bodies].join('\n') }
     ctx.cwdInsideDir = insideDir(ctx.cwd)
     // WORKERCFGDIR1104: the segment's own text (a heredoc body is never globbed) and the whole command (re-shelling)
@@ -2173,7 +2203,20 @@ export function installFileDeny(command, opts = {}) {
       if ((seg.sep === '|' || seg.sep === '|&') && next) {
         const nw = shellWords(next.own)
         const nn = nw ? commandName(nw) : ''
-        if (!nw || !(READERS.has(nn) || isReadOnlyFsCommand(nw, nn))) return true
+        // MSGSINK1118: the inter-agent helper's stdin is message TEXT, so a quoted heredoc piped into it is data, not a
+        // file list acted on -- the shape CLAUDE.md prescribes for every message. Narrow on purpose: the exception
+        // holds ONLY while the hit comes from the heredoc body alone. If the reader's OWN words name a protected path
+        // (`cat ~/.claude/settings.json | bash scripts/agent-msg.sh ... -`), that file's CONTENT would leave as the
+        // message, and the deny stays.
+        // DASHPROSESINK1124: the same for the dashboard API helper on its PROSE endpoints (daily log, memories,
+        // kanban comment). Measured cause of the false positive: ordinary Hungarian prose ends a parenthesis with a
+        // period ("... (ket koron)."), the word reader splits that into a bare `.`, `.` is a TARGET_SEGMENT_NAME, and
+        // in an agent's own directory `.` resolves to a cwd that CONTAINS a protected path -- an 'ancestor' hit. Every
+        // other branch of this loop already lets an ancestor-only hit pass; this one returned before reaching that
+        // rule. Added here, not in isPipeSink, so the self-pace surface and laterRuns keep their current reading.
+        const hitFromBodyOnly = hitsBoth(ownText).length === 0
+        const dataSink = hitFromBodyOnly && (isPipeSink(nw, nn) || isDashApiProseSink(nw, nn))
+        if (!nw || !(READERS.has(nn) || isReadOnlyFsCommand(nw, nn) || dataSink)) return true
       }
       moveCwd(own, seg, ctx)
       continue

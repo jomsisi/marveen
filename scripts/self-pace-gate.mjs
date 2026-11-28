@@ -555,7 +555,9 @@ export function protectedSegments(command) {
 
 // protectedSegments plus what the definite-assignment rule needs: the separator after each segment ('' after the
 // last) and the mask. `quoteAware` false = the naive fallback, where no separator is known.
-function protectedSplit(command) {
+// Exported for the SQLGLOBARG1124 (2) composite test: a test that split with the naive splitSegments would
+// measure a different command (it cuts on the `)` of COUNT(*)), which is the mistake this round is about.
+export function protectedSplit(command) {
   const src = String(command ?? '').replace(/\\\r?\n/g, ' ')
   const heredocs = []
   const masked = maskInertLiterals(src, heredocs)
@@ -801,6 +803,44 @@ function inertCurlHeaders(src) {
 }
 
 // A glob, brace or unresolved word that can expand onto a protected name.
+// SQLGLOBARG1124 (sanyiba 13467, boss 13468): in `sqlite3 -readonly <db> "SELECT COUNT(*) FROM t"` the `*` is SQL
+// syntax, not a path operand -- sqlite3 expands no filename globs, and a SQL `*` / `LIKE` / `GLOB` pattern is matched
+// against DATA. The gate read it as a bare glob: `literalWords` deliberately leaves a glob-only token alone in a
+// quoted span (a re-shelled `"*"` IS expanded), and the compensating skip (bareGlobQuoted) only applies in the
+// CALLER'S OWN project dir. From the install root -- the cwd CLAUDE.md's own recipe uses, since the db path there is
+// relative -- the quoted `*` expanded onto .env / scripts / store, so an explicitly allowed read (`sqlite3 -readonly`,
+// SELECT) was denied for every sub-agent. Measured 2026-11-24: same command from the agent's own dir or from a third
+// directory passed, `count(id)` passed, and the main agent (whose project dir IS the install root) never saw it.
+//
+// The shape this recognises is exactly the measured one, and nothing wider: `-readonly`, no other option, exactly two
+// operands (the db and ONE sql argument), no dot-command, no expansion. Anything else keeps the deny -- more
+// arguments, `.read` / `.backup` / `.restore`, another reader, a re-shelled command (there `literal` is already false,
+// so this never runs). It removes only the GLOB reading: a path written out inside the SQL stays a word the gate sees,
+// so the db-file and protected-path rules are untouched.
+const SQLITE_NAMES = new Set(['sqlite3', 'sqlite'])
+const SQL_DOT_LINE_RX = /(?:^|\n)[ \t]*\./
+const SQL_DOT_WORD_RX = /\.(?:read|backup|restore|import|output|once|log|shell|system|clone|save|dump|excel|www|open|load)\b/i
+export function sqliteReadonlyQuery(words, name) {
+  if (!words || !words.length || !SQLITE_NAMES.has(name)) return false
+  const rest = words.slice(1)
+  if (!rest.some((w) => w.value === '-readonly')) return false
+  const operands = []
+  for (const w of rest) {
+    if (w.value === '-readonly') continue
+    if (w.value.startsWith('-')) return false
+    operands.push(w.value)
+  }
+  if (operands.length !== 2) return false
+  const sql = operands[1]
+  if (SQL_DOT_LINE_RX.test(sql) || SQL_DOT_WORD_RX.test(sql)) return false
+  // An expansion anywhere: the shell substitutes BEFORE sqlite3 sees the text, so a value carrying a newline and
+  // a dot-command would walk straight past the two checks above. A `w.dollar` test is NOT enough, and that is easy
+  // to get wrong: measured, shellWords sets it only for an UNQUOTED expansion (`db $T`), while "SELECT * FROM $T"
+  // keeps the $ in the value with dollar=false -- and inside double quotes the shell expands it just the same.
+  if (words.some((w) => w.dollar || /[$`]/.test(w.value))) return false
+  return true
+}
+
 function protectedPatternWord(text, ctx) {
   const src = inertCurlHeaders(String(text).replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ''))
   // An unresolved expansion is read as any text. One that STARTS a word may be an
@@ -819,7 +859,14 @@ function protectedPatternWord(text, ctx) {
       if (sameKey(real, ctx.root) || sameKey(real, ctx.store)) return true
     }
   }
-  for (const raw of words) {
+  // SQLGLOBARG1124 (2): in `sqlite3 -readonly <db> "SELECT COUNT(*) FROM t"` the `*` is SQL syntax, not a path
+  // operand -- sqlite3 expands no filename globs. The db-write gate reads the same word the same way and was
+  // narrowed for it (#6); THIS check kept denying the very same command, so only the deny MESSAGE changed and the
+  // call stayed blocked (lucky measured it, sanyiba reproduced and found this site). The name-mention checks above
+  // are untouched: a protected path written out INSIDE the SQL is still a word this gate sees.
+  const sqlWords = shellWords(String(text ?? ''))
+  const sqlRead = !!sqlWords && sqliteReadonlyQuery(sqlWords, commandName(sqlWords))
+  for (const raw of sqlRead ? [] : words) {
     // A word that STARTS with an unresolved expansion may be absolute: no known parent,
     // unless the cwd itself is the root or the store dir (then a relative reading counts).
     const unknownStart = raw.startsWith(UNRESOLVED) && !cwdProtected
@@ -2143,12 +2190,38 @@ export function isReadOnlyFsCommand(words, name) {
 }
 
 const AGENT_MSG_RX = /(?:^|\/)scripts\/agent-msg\.sh$/
+// MSGSINK1118: BOTH inter-agent helpers take the message text on stdin and do nothing else with it, so a reader piped
+// into one is a data sink, not a program acting on the file list it reads. Kept separate from AGENT_MSG_RX on purpose:
+// that one also drives the argument-INDEX residue below (contentIdx = helperAt + 3), and agent-msg-close.sh takes
+// `<id> [done|failed] -`, i.e. an OPTIONAL status, so the content can sit at +2 as well.
+const MSG_HELPER_SINK_RX = /(?:^|\/)scripts\/agent-msg(?:-close)?\.sh$/
 const KANBAN_TOOL_RX = /(?:^|\/)scripts\/kartya-es-ertesites\.py$/
-function isPipeSink(words, name) {
+// DASHPROSESINK1124: the dashboard API helper takes its payload on stdin and does nothing else with it either
+// (`BODY="$(timeout cat)"`, validated as JSON, handed to `curl -d`), so a reader piped into it is a data sink too --
+// and `cat <<'JSON' | bash scripts/dash-api.sh POST /api/daily-log` is the shape every CLAUDE.md PRESCRIBES for the
+// daily log, the memory writes and the kanban comments. MSGSINK1118 left it closed on purpose, with this reason:
+// "the endpoint is chosen in the same command and the list includes /api/approvals, /api/vault, /api/schedules".
+// That objection is the DISCRIMINATOR, not a reason to stay closed: the endpoint is one of the command's own words,
+// so this gate can read it. Only the PROSE endpoints are a sink; /api/approvals, /api/vault, /api/schedules, an
+// unknown path and a traversed one ("/api/daily-log/../vault") keep the deny, by construction -- an endpoint this
+// list does not name is not a sink. The helper itself refuses a third argument (`[ "$#" -le 2 ]`), so the shape is
+// exactly `<method> <path>`: more words mean another program's arguments, and the deny stays.
+const DASH_API_RX = /(?:^|\/)scripts\/dash-api\.sh$/
+const DASH_PROSE_PATH_RX = /^\/api\/(?:daily-log|memories|kanban\/[A-Za-z0-9][\w.-]*\/comments)$/
+export function isDashApiProseSink(words, name) {
+  if (!words || !words.length) return false
+  const i = (name === 'bash' || name === 'sh') ? 1 : 0
+  const script = words[i]
+  if (!script || !DASH_API_RX.test(script.value)) return false
+  const rest = words.slice(i + 1).map((w) => w.value)
+  if (rest.length !== 2 || rest[0] !== 'POST' || !DASH_PROSE_PATH_RX.test(rest[1])) return false
+  return words.every((w) => !w.dollar && !w.star)
+}
+export function isPipeSink(words, name) {
   if (TEXT_FILTERS.has(name)) return isReadOnlyFsCommand(words, name)
-  // the inter-agent helper: its stdin becomes message content, nothing else
+  // the inter-agent helpers: their stdin becomes message content, nothing else
   const script = (name === 'bash' || name === 'sh') ? words[1] : words[0]
-  return !!script && AGENT_MSG_RX.test(script.value) && words.every((w) => !w.dollar)
+  return !!script && MSG_HELPER_SINK_RX.test(script.value) && words.every((w) => !w.dollar)
 }
 
 // Does a later segment of the same command run or feed a file segment [k] wrote? Then the file is a script, whatever
@@ -2185,7 +2258,10 @@ export function laterRuns(segs, k, targets) {
     if (FILE_RUNNERS.has(name)) return true
     if ((s.sep === '|' || s.sep === '|&') && segs[j + 1]) {
       const nw = shellWords(segs[j + 1].own)
-      if (!nw || isFileRunner(commandName(nw))) return true
+      const nn = nw ? commandName(nw) : ''
+      // MSGSINK1118: `bash scripts/agent-msg.sh ... -` is a file runner by its command word only; the written file is
+      // the message TEXT on its stdin, not a script it runs.
+      if (!nw || (isFileRunner(nn) && !isPipeSink(nw, nn))) return true
     }
   }
   return false
