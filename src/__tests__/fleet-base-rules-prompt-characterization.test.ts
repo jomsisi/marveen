@@ -98,23 +98,30 @@ async function promptFor(lang: 'hu' | 'en', name: string, driveFolder: string): 
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
 
 // Measured on develop c0951d76f, BEFORE renderFleetBaseRules was lifted out of the two prompts.
+// FORK: these 16 hashes are the FORK's own creation-prompt text, regenerated at the v1.51.0
+// merge. Upstream's values cannot hold here -- the fork's agent-scaffold.ts diverges well
+// beyond any one block (absolute scriptsDir, the autonomy-file paths, the api-helper recipes),
+// so even the variants whose ping block is byte-identical to upstream's hash differently.
+// What the test still buys, and why it is kept: an UNINTENDED change to OUR text turns it red.
+// MANUAL STEP: every future upstream merge that touches the generated fleet text needs these
+// 16 hashes regenerated here, deliberately, after reading the rendered diff.
 const EXPECTED: Record<string, string> = {
-  'en:own-curl:drive=none': '1a78284d41338e86abedb9ff1c50c38264f35e2b31bbe670e19ca80abb0b6f61',
-  'en:own-curl:drive=set': 'c661ac89f475a45b27ca137d2ac795414e6e7f86d8c6bc7cfe4ee87a3c232ed8',
-  'en:own-helper:drive=none': '63ef0b360f324170625391f45f71f1b3bf285d98e472da2cdd694bf868474472',
-  'en:own-helper:drive=set': 'a8c14161345eb4a7fc98c71d1029ba52a5d476efce99311bdc7008479ef6c09c',
-  'en:shared-curl:drive=none': '74bdec347003f43ef8130fbe1a3e011a830f54324e22db853371df4891d0dace',
-  'en:shared-curl:drive=set': 'f46f68f8c4517554d36a620da62d8a177384b0aa0210a25a40b33be3aec8fe1d',
-  'en:shared-helper:drive=none': '088a2eb8302eeab017e3ed8e5b048835851470cf6b0cd16e5b097372e4209ee8',
-  'en:shared-helper:drive=set': '8d0f615acaea005ccf7423a5af01e9111dcc20924c1ecc7f88909d719d316fb8',
-  'hu:own-curl:drive=none': '54ca58b2b2923ed5188f12633b7ffa3ec34241d6a183210228499b1061d2a7d3',
-  'hu:own-curl:drive=set': '1d5af3b6f56bc9f8956c495727ca1cebe30757c380593217c0ede10d05b02cd2',
-  'hu:own-helper:drive=none': '8dec901f7ee67b8ccd69b8f737daa3b85c159a34dbc4111b395d5ef49e5435eb',
-  'hu:own-helper:drive=set': 'caedee3fc29057f13865e78be67a782ac1d234e695cb278cbd6711460e85f2a6',
-  'hu:shared-curl:drive=none': '8413bed4db284d27d510289679f5dd1096401bf164ce1a976d4dd0813e513fb2',
-  'hu:shared-curl:drive=set': '41488e512305a5d7b7509838962a2f2b3cf57e53df23535fe1dbd6af234abeef',
-  'hu:shared-helper:drive=none': 'e2b13c53a0d8cd2c966f6e99145d0bcc8c291156be1da096bb0cbf9945cd9f3b',
-  'hu:shared-helper:drive=set': '073d1d1cf83c067baaea0b7fb71ebd374fa4c07a1f020452fc8d6b936f7e8531',
+  'en:own-curl:drive=none': 'bd3895e61544e45385ce852d4af216782aebcf3908d043acc1862a000da7e571',
+  'en:own-curl:drive=set': 'c21ed62873b538fec9f57f2cfa9cb6650d144642d74c3f733f78eed956efa4b7',
+  'en:own-helper:drive=none': '1fe21fdadbe4865fa34a3225aa7939d1b759135e0d3008536f5458460dba0bb2',
+  'en:own-helper:drive=set': 'fecf198016b7912477009fd3deed8880084adb2fc88dc1192d2748290816b0cc',
+  'en:shared-curl:drive=none': '7c6bae7a8ea0315a115ffbc7e19fffc240724419cde7ee8de767cb2c98be9d74',
+  'en:shared-curl:drive=set': 'ac90dd2701c1a090486a71874e1d0b904387de855d199386332df3f11c7bc04f',
+  'en:shared-helper:drive=none': '0c80fdd6be5bfe2444c05279334f2405e5c77fb1f8380ec2e2747023d9ed9e37',
+  'en:shared-helper:drive=set': '12e493cd52fa83705605045fc2d7b0980521471f7e3a866befe9328bc13a6578',
+  'hu:own-curl:drive=none': '3f32ef917d25b68c57933f2fb4878fc1556ee3ccc070a7cb27f5ba69c75f7b44',
+  'hu:own-curl:drive=set': 'b28fd9f30cd4767da66aeca7f2e03252f9dc9b993b6a3f9f30a8a2002a9c9dda',
+  'hu:own-helper:drive=none': '10868a522607c814e33da05aa036c653476adfa5adb93877c7dd93fa7f4bbbaa',
+  'hu:own-helper:drive=set': 'cd7205901cc779cb5fed8bad0133efaba8a61761cbb917b0f10a7dc60e825645',
+  'hu:shared-curl:drive=none': '62dc57ae01b094665ce9efc068eb59d62c7546cf5a9e2ca5af45d9e4798cf7c8',
+  'hu:shared-curl:drive=set': 'b208ac85fcc765d0b77108ad281aaa93470c1d1d924afb2060e696e436771fbe',
+  'hu:shared-helper:drive=none': '959c94dd075b71e50b654f517f4150e19e1a2faa4df86f7e6340d4b0f17816f2',
+  'hu:shared-helper:drive=set': '656096c70b977d8dda8071126dcb24002aaf0f6085ac08da8b4d213d1086caf4',
 }
 
 describe('the sub-agent creation prompt is byte-identical across the fleet base rules lift (N12)', () => {

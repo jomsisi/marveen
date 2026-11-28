@@ -84,13 +84,23 @@ describe('renderFleetBaseRules (plan 4.3 addendum (6))', () => {
       stage('pkg', PACKAGE_SHELL_PREFIX_TEXT, true, true)
       const out = sc.renderFleetBaseRules({ agentName: 'pkg', lang, helper: false, tokenPath: join(dir('pkg'), '.dashboard-token'), driveFolder: '' })
       expect(out).not.toContain('AGENT_NAME')
-      expect(out).toContain('"from":"pkg"')
-      expect(out).toContain(join(dir('pkg'), '.dashboard-token'))
+      // Fork recipe, not upstream's curl: the ping goes `cat <<'MSG' | bash <root>/scripts/agent-msg.sh
+      // <agent> <main> -`, so there is no JSON payload to carry a '"from":"<agent>"'. The property that
+      // assertion pinned -- the rendered block names THIS agent as the sender -- is pinned on the
+      // recipe we do emit.
+      expect(out).toContain('agent-msg.sh pkg agent-a')
+      // And the token assertion is INVERTED on purpose: upstream's curl recipe had to carry the
+      // token path, ours must not put a token on the command line at all (the helper reads it).
+      // So the coverage does not shrink, it flips: the test now pins the fork's own rule.
+      expect(out).not.toContain(join(dir('pkg'), '.dashboard-token'))
       expect(out).toContain('agent-a')
       expect(out).toContain('TestOwner')
       const helper = sc.renderFleetBaseRules({ agentName: 'pkg', lang, helper: true, tokenPath: join(dir('pkg'), '.dashboard-token'), driveFolder: 'D1' })
       expect(helper).not.toContain('AGENT_NAME')
       expect(helper).toContain('message pkg agent-a')
+      // The helper branch DOES carry a path with the agent's own name: the payload file the sender's
+      // text is written into (apiPayloadPath), which is what makes the recipe agent-specific.
+      expect(helper).toContain(join(dir('pkg'), 'api-uzenet.txt'))
       expect(helper).toContain('drive/folders/D1')
     })
   }
@@ -111,7 +121,10 @@ describe('ensureFleetBaseRulesSection (plan 4.3 addendum (4), mutant 46)', () =>
     expect(startsWithPackageShell(Buffer.from(text))).toBe(true)
     expect(text.startsWith(PACKAGE_SHELL_PREFIX_TEXT + '\n' + sc.FLEET_BASE_RULES_BEGIN + '\n')).toBe(true)
     expect(text).toContain(sc.FLEET_BASE_RULES_END + '\n\nOwner notes.\n')
-    expect(text).toContain(join(dir('pkg'), '.dashboard-token'))
+    // Witness that the block really was rendered for THIS agent: the fork's ping recipe names it.
+    // (Upstream asserted the token path here; the fork's recipe keeps no token on the command line.)
+    expect(text).toContain('agent-msg.sh pkg agent-a')
+    expect(text).not.toContain(join(dir('pkg'), '.dashboard-token'))
     expect(text).not.toContain('AGENT_NAME')
   })
 
@@ -121,7 +134,10 @@ describe('ensureFleetBaseRulesSection (plan 4.3 addendum (4), mutant 46)', () =>
     sc.ensureFleetBaseRulesSection('pkg', '')
     const once = readFileSync(claudeMd('pkg'), 'utf-8')
     expect(once).not.toContain('/old/token/path')
-    expect(once).toContain(join(dir('pkg'), '.dashboard-token'))
+    // Same substitution as above: the re-render is witnessed by the agent-named recipe, and the
+    // fork's rule (no token on the command line) is asserted alongside it.
+    expect(once).toContain('agent-msg.sh pkg agent-a')
+    expect(once).not.toContain(join(dir('pkg'), '.dashboard-token'))
     expect(once.endsWith(sc.FLEET_BASE_RULES_END + '\n\nTail.\n')).toBe(true)
     expect(once.split(sc.FLEET_BASE_RULES_BEGIN).length).toBe(2)
     sc.ensureFleetBaseRulesSection('pkg', '')
