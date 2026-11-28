@@ -82,6 +82,14 @@ vi.mock('../web/active-model.js', () => ({
   readActiveModelFromProjectDir: () => null,
   readTranscriptMtimeFromProjectDir: () => null,
   readTranscriptTailFromProjectDir: () => null,
+  // fork: on the restart branch the restart-EFFECT check reads the newest
+  // transcript NAME before the restart (context-guard-runner.ts,
+  // `elozoTranszkript`), so this mock has to declare it. Undeclared, the vitest
+  // mock barrier THROWS inside the restart action: the outer catch logs
+  // 'action failed', restartAgentProcess is never called, and the drain this
+  // file measures never runs. Same declaration as in
+  // context-guard-resume-persist.test.ts, for the same reason.
+  readNewestTranscriptNameFromProjectDir: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'main-channels' }))
 vi.mock('../notify.js', () => ({ notifyChannel: async () => {} }))
