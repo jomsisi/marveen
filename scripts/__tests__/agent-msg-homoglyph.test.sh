@@ -154,7 +154,7 @@ import sys
 
 root = sys.argv[1]
 sys.path.insert(0, os.path.join(root, "scripts", "lib"))
-from mixed_script import mixed_script_words
+from mixed_script import mixed_script_words, isolated_nonlatin_words
 
 CY, GR = chr(0x43E), chr(0x3BF)
 corpus = [
@@ -168,10 +168,22 @@ corpus = [
     # ...but a non-letter that DISGUISES a latin letter is not neutral.
     "verz\u2160o",
     "kev%srt sz%s egyben" % (CY, GR),
+    # HOMOGLYPHISOLATED1212: an isolated all-Cyrillic word -- the UNION case.
+    # Without it the union fix above is itself unmeasured: every other corpus
+    # line is decided by the mixed-script rule alone.
+    "Hat %s, akkor ennyi" % (chr(0x430) + chr(0x433) + chr(0x430)),
+    # ...and the two exemptions, on this path too: a two-word run and a
+    # one-letter word must stay CLEAN on both sides.
+    "Ket szo: %s %s vege" % (chr(0x434) + chr(0x43E) + chr(0x43C),
+                             chr(0x441) + chr(0x430) + chr(0x434)),
+    "ez %s hianyzo betu" % chr(0x430),
 ]
 bad = 0
 for text in corpus:
-    hook = bool(mixed_script_words(text))
+    # The gate's verdict is the UNION of both rules, so the reference must be
+    # too. Comparing against the mixed-script rule alone made an isolated
+    # non-Latin word look like DRIFT while both paths were right.
+    hook = bool(mixed_script_words(text)) or bool(isolated_nonlatin_words(text))
     rc = subprocess.run(
         [sys.executable, os.path.join(root, "scripts", "lib", "homoglyph.py")],
         input=text, capture_output=True, text=True).returncode
@@ -241,6 +253,57 @@ ok "  ...and it says the checker crashed, not that the text was refused" \
 ENVX="MARVEEN_HOMOGLYPH_BIN=$SANDBOX/nincs-ilyen.py" send "tiszta szoveg checker nelkul"
 ok "a missing checker still sends (fail-open)" "$([ "$RC" = "0" ] && [ "$CALLED" = "yes" ] && echo 0 || echo 1)" "rc=$RC"
 ok "  ...but says so out loud" "$(printf '%s' "$ERR" | grep -q 'UNCHECKED' && echo 0 || echo 1)" "stderr: $ERR"
+
+
+# --- AN ENTIRELY NON-LATIN WORD STANDING IN LATIN TEXT ----------------------
+# HOMOGLYPHISOLATED1212 (#1541 follow-up). The rule above is WORD-LOCAL, so it
+# cannot see this: a word written entirely in Cyrillic, alone between Hungarian
+# words. Three real cases on record (messages 3993, 4853, daily log 2443) -- all
+# the same three-letter word, all passed by the mixed-script rule by design.
+#
+# THE DISTINGUISHING FEATURE IS THE RUN, not the script. The Russian quote above
+# (two consecutive Cyrillic words) must keep passing, and does: that case is the
+# control for this one, not a separate concern.
+LONE="$(python3 -c 'print(chr(0x430)+chr(0x433)+chr(0x430))')"   # three Cyrillic letters
+ENVX= send "Hat ${LONE}, akkor ezt most megmertem"
+ok "an isolated all-Cyrillic word is refused" \
+   "$([ "$RC" = "3" ] && [ "$CALLED" = "no" ] && echo 0 || echo 1)" "rc=$RC curl-called=$CALLED err: $ERR"
+ok "  ...and the refusal names the script" \
+   "$(printf '%s' "$ERR" | grep -qi 'CYRILLIC' && echo 0 || echo 1)" "stderr: $ERR"
+# mask() turns an ENTIRELY non-Latin word into `???`, which names NOTHING when a
+# message holds several. The codepoints identify it exactly -- and a codepoint
+# list cannot be copied back into a message as a contaminated word.
+ok "  ...and it gives the codepoints, because the mask is all question marks" \
+   "$(printf '%s' "$ERR" | grep -q 'U+0430 U+0433 U+0430' && echo 0 || echo 1)" "stderr: $ERR"
+ok "  ...and the report still does NOT carry the raw letters" \
+   "$(printf '%s' "$ERR" | python3 -c 'import sys,unicodedata; t=sys.stdin.read(); sys.exit(1 if [c for c in t if ord(c)>127 and "CYRILLIC" in unicodedata.name(c,"")] else 0)' && echo 0 || echo 1)" \
+   "stderr carries the raw Cyrillic letters: $ERR"
+# THE RUN, measured in both directions. One word -> refused (above); TWO
+# consecutive -> sent. Without this pair the rule could be "any pure non-Latin
+# word" and every assertion here would still pass, while #1541's exemption died.
+ENVX= send "Idezet: $(python3 -c 'print(chr(0x418)+chr(0x434)+chr(0x451)+chr(0x442)+" "+chr(0x434)+chr(0x43E)+chr(0x436)+chr(0x434)+chr(0x44C))') -- ennyi"
+ok "TWO consecutive non-Latin words are still SENT (a quote, not contamination)" \
+   "$([ "$RC" = "0" ] && [ "$CALLED" = "yes" ] && echo 0 || echo 1)" "rc=$RC curl-called=$CALLED err: $ERR"
+# A KNOWN, DELIBERATE GAP, tested so that nobody believes it is covered and
+# nobody "fixes" it by accident. Hungarian has one-letter words ("a", "s"), so a
+# lone Cyrillic `a` where a Hungarian "a" belongs passes. Dropping the length
+# test costs 83 findings instead of 16 on the same 29k-line corpus: it turns a
+# usable signal into noise. If this case ever starts FAILING, that is a policy
+# change and it needs its own measurement, not a quick fix here.
+ONE="$(python3 -c 'print(chr(0x430))')"
+ENVX= send "ez ${ONE} hianyzo betu esete"
+ok "a ONE-letter non-Latin word passes -- documented blind spot, not an oversight" \
+   "$([ "$RC" = "0" ] && [ "$CALLED" = "yes" ] && echo 0 || echo 1)" "rc=$RC curl-called=$CALLED err: $ERR"
+# AND THE DEFAULT ROUTE, which is what the card's harm actually travelled: here
+# the gate WARNS and the message GOES OUT (fork policy, 2026-09-02). So this
+# change does not PREVENT the recorded harm on the everyday route -- it tells
+# the sender. Refusing is still opt-in.
+: > "$SANDBOX/calls.txt"
+printf 'Hat %s, akkor ennyi' "$LONE" | env PATH="$BIN:$PATH" CURL_CALLS="$SANDBOX/calls.txt" \
+  MARVEEN_TOKEN_FILE="$SANDBOX/token" /bin/bash "$HELPER" igor hex - >"$SANDBOX/out.txt" 2>"$SANDBOX/err.txt"
+LRC=$?
+ok "default mode: an isolated non-Latin word is sent WITH A WARNING, not refused" \
+   "$([ "$LRC" = "0" ] && [ -s "$SANDBOX/calls.txt" ] && grep -qi 'WARN' "$SANDBOX/err.txt" && echo 0 || echo 1)" "rc=$LRC"
 
 echo
 echo "$((N-FAILS))/$N passed  (helper under test: $HELPER)"

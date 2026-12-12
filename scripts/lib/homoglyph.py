@@ -39,7 +39,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mixed_script import char_script, mixed_script_words  # noqa: E402
+from mixed_script import (  # noqa: E402
+    char_script, mixed_script_words, isolated_nonlatin_words,
+)
 
 
 def mask(word):
@@ -53,9 +55,21 @@ def mask(word):
                    for c in word)
 
 
+def codepoints(word):
+    """`U+0430 U+0433 U+0430` -- identifies the word without carrying it.
+
+    mask() turns an ENTIRELY non-Latin word into `???`, which names nothing:
+    with several such words in one message the sender cannot tell which is
+    which. The codepoints identify it exactly, and a codepoint list is not a
+    copyable contaminated form.
+    """
+    return " ".join(f"U+{ord(c):04X}" for c in word)
+
+
 def main():
     t = sys.stdin.read()
     bad = mixed_script_words(t)
+    lone = isolated_nonlatin_words(t)
     if bad:
         for word, _ch, name in bad[:10]:
             sys.stderr.write(f"  {mask(word)}  <- {name}\n")
@@ -69,6 +83,20 @@ def main():
             "  Mit tegyel: ird UJRA a fenti szo(ka)t, ne masold at a\n"
             "  szennyezett alakot. Automatikus csere nincs es nem is lesz:\n"
             "  az alakra illeszkedo betu nem feltetlenul a szandekolt szo.\n")
+        return 3
+    if lone:
+        for word, _ch, name in lone[:10]:
+            sys.stderr.write(f"  {mask(word)}  <- {name}, teljes szo: {codepoints(word)}\n")
+        if len(lone) > 10:
+            sys.stderr.write(f"  ... and {len(lone) - 10} more\n")
+        sys.stderr.write(
+            f"NEM KULDOM EL: {len(lone)} maganyos nem-latin szo a szovegben.\n")
+        sys.stderr.write(
+            "  Latin szoveg kozepen allo, TELJESEN nem-latin szo. Olvasva magyarnak\n"
+            "  latszik, de egyetlen keresesre sem talal, es a maszk (???) nem mutatja\n"
+            "  meg, melyik volt: a kodpontok azonositjak.\n"
+            "  Mit tegyel: ird UJRA a szot latin betukkel. Idegen nyelvu IDEZET (tobb\n"
+            "  egymast koveto nem-latin szo) es EGYBETUS szo szandekosan atmegy.\n")
         return 3
     sys.stdout.write(t)
     return 0

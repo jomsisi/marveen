@@ -84,3 +84,72 @@ def mixed_script_words(text: str):
                 bad_name = "UNKNOWN"
             out.append((word, bad, f"{bad_name} (U+{ord(bad):04X})"))
     return out
+
+
+# HOMOGLYPHISOLATED1212 (#1541 follow-up, measured 2026-12-12). The rule above is
+# WORD-LOCAL, so it cannot see the case the card is actually about: a word written
+# ENTIRELY in Cyrillic, standing in Hungarian text. `mixed_script_words` passes it
+# by design -- and that design is right for a Russian sentence or a Greek symbol.
+#
+# THE DISTINGUISHING FEATURE IS THE RUN, not the word. A Russian sentence is MANY
+# consecutive non-Latin words; a contaminated token is ONE, with Latin words on
+# either side. Four variants were measured over 29,411 corpus lines (agent
+# messages + daily logs); the owner chose the last one:
+#
+#     run <= 1                                          83 hits / 20 words
+#     run <= 1 AND a Latin neighbour                     83 / 20
+#     ... AND every letter in the measured confusable set 57 /  9   <- BLIND, see below
+#     ... AND at least 2 letters                         16 /  7   <- THIS ONE
+#
+# WHY NOT THE CONFUSABLE-ONLY VARIANT, which looks the most conservative: it
+# catches NONE of the three real cases on record (messages 3993, 4853, daily log
+# 2443 -- all the same three-letter word), because one of its letters, CYRILLIC
+# SMALL LETTER GHE, is absent from the measured confusable set. The strictest
+# variant was blind to the very thing the card is about. The variant chosen here
+# catches all three.
+#
+# TWO LIMITS, STATED BECAUSE NEITHER IS VISIBLE FROM THE CODE:
+#   * ONE-LETTER BLIND SPOT. Hungarian has one-letter words ("a", "s"), so a lone
+#     Cyrillic `а` standing where a Hungarian "a" belongs passes. Dropping the
+#     length test costs 83 findings instead of 16 on the same corpus, i.e. it
+#     turns a usable signal into noise. The blind spot is the price.
+#   * THE 16 IS AN UPPER BOUND ON A PROXY CORPUS. It was measured on INTERNAL
+#     traffic; this gate also runs on OUTGOING MAIL, which was not swept. The
+#     number bounds this corpus, it does not describe the gate's real traffic.
+#
+# The neighbour test asks "is the adjacent token NOT a pure non-Latin word", so a
+# token made only of SCRIPT_NEUTRAL characters ("µ") counts as a Latin neighbour.
+# That is the semantics the numbers above were measured with; it is kept verbatim
+# rather than tightened, so the measurement still describes this code.
+def isolated_nonlatin_words(text: str):
+    """Return [(word, bad_char, "NAME (U+XXXX)"), ...] -- same shape as
+    mixed_script_words -- for a word that is entirely non-Latin, stands alone
+    between Latin words, and is at least two letters long."""
+    words = UWORD.findall(text)
+    pure = []
+    for word in words:
+        scripts = {char_script(ch) for ch in word} - {"NEUTRAL"}
+        pure.append(bool(scripts) and "LATIN" not in scripts)
+
+    def latin_neighbour(i: int) -> bool:
+        return 0 <= i < len(words) and not pure[i]
+
+    out = []
+    i = 0
+    while i < len(words):
+        if not pure[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(words) and pure[j]:
+            j += 1
+        if j - i == 1 and len(words[i]) >= 2 and (latin_neighbour(i - 1) or latin_neighbour(j)):
+            word = words[i]
+            bad = next(ch for ch in word if char_script(ch) not in ("LATIN", "NEUTRAL"))
+            try:
+                bad_name = unicodedata.name(bad)
+            except ValueError:
+                bad_name = "UNKNOWN"
+            out.append((word, bad, f"{bad_name} (U+{ord(bad):04X})"))
+        i = j
+    return out

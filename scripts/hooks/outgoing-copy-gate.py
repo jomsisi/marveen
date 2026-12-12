@@ -4132,6 +4132,7 @@ try:
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
     from mixed_script import (  # noqa: E402
         UWORD, SCRIPT_NEUTRAL, char_script, mixed_script_words,
+        isolated_nonlatin_words,
     )
 except Exception as _mixed_exc:  # noqa: BLE001 -- deliberate fail-closed stub
     _MIXED_ERR = repr(_mixed_exc)
@@ -4142,6 +4143,12 @@ except Exception as _mixed_exc:  # noqa: BLE001 -- deliberate fail-closed stub
         return "UNKNOWN"
 
     def mixed_script_words(text: str):
+        raise MixedScriptUnavailable(_MIXED_ERR)
+
+    # The isolated-word rule fails closed TOO. A stub that returned [] would
+    # make a missing module look like a clean text on this axis -- the exact
+    # shape the fail-closed design above exists to prevent.
+    def isolated_nonlatin_words(text: str):
         raise MixedScriptUnavailable(_MIXED_ERR)
 
 _char_script = char_script   # the name this file used before the extraction
@@ -5021,8 +5028,11 @@ def audit(text: str):
     # homoglifaja atcsuszna (merve: a 'kerlek+koszonom' paros keves a
     # nyelv-detektorhoz). A konkret szot ES karaktert nevezzuk meg, mert a
     # hiba szemre lathatatlan -- enelkul a javitas talalgatas lenne.
+    # Both rules come from the same module, so ONE import failure must give ONE
+    # message, not two: they share the try block.
     try:
         mixed = mixed_script_words(prose)
+        isolated = isolated_nonlatin_words(prose)
     except MixedScriptUnavailable as exc:
         problems.append(
             "A VEGYES-IRASRENDSZER SZABALY NEM TOLTHETO BE "
@@ -5031,12 +5041,22 @@ def audit(text: str):
             "Szandekosan fail-closed."
         )
         mixed = []
+        isolated = []
     if mixed:
         shown = "; ".join(f"{w!r} -- benne {name}" for w, _c, name in mixed[:5])
         more = f" (+{len(mixed) - 5} tovabbi)" if len(mixed) > 5 else ""
         problems.append(
             f"VEGYES IRASRENDSZERU SZO (homoglifa), {len(mixed)} db: {shown}{more}. "
             "Latin szoba keveredett nem-latin betu: olvasva lathatatlan, de a keresest/grepet neman eltori."
+        )
+    if isolated:
+        shown = "; ".join(f"{w!r} -- benne {name}" for w, _c, name in isolated[:5])
+        more = f" (+{len(isolated) - 5} tovabbi)" if len(isolated) > 5 else ""
+        problems.append(
+            f"MAGANYOS NEM-LATIN SZO (homoglifa), {len(isolated)} db: {shown}{more}. "
+            "Latin szoveg KOZEPEN allo, teljesen nem-latin szo: olvasva magyarnak latszik, "
+            "de egyetlen keresesre sem talal. Egy idegen nyelvu IDEZET (tobb egymast koveto "
+            "nem-latin szo) es az EGYBETUS szo szandekosan NEM lelet."
         )
     # MASODIK TENGELY, es NEM kap SZANDEKOS-felmentest: egy lathatatlan formazo karakter a mi
     # szovegeinkben sosem szandekos. Ha egy lap EPP errol szol, a KODPONT-alakot irja le
@@ -5287,6 +5307,7 @@ def inter_agent_homoglyph_gate(cmd: str) -> None:
         sys.exit(0)
     try:
         mixed = mixed_script_words(text)
+        isolated = isolated_nonlatin_words(text)
     except MixedScriptUnavailable as exc:
         sys.stderr.write(
             "KIMENO-SZOVEG KAPU (inter-agent): TILTVA -- a vegyes-irasrendszer szabaly "
@@ -5303,6 +5324,17 @@ def inter_agent_homoglyph_gate(cmd: str) -> None:
             f"{len(mixed)} db: {shown}{more}.\n"
             "Egy kartya-azonositoban, agens-nevben vagy utvonalban ez neman felreiranyit. "
             "Javitsd a szoveget es kuldd ujra. (Itt CSAK a homoglifa fut, ekezet- es copy-szabaly nem.)\n"
+        )
+        sys.exit(2)
+    if isolated:
+        shown = "; ".join(f"{w!r} -- benne {name}" for w, _c, name in isolated[:5])
+        more = f" (+{len(isolated) - 5} tovabbi)" if len(isolated) > 5 else ""
+        sys.stderr.write(
+            "KIMENO-SZOVEG KAPU (inter-agent): TILTVA -- MAGANYOS NEM-LATIN SZO (homoglifa), "
+            f"{len(isolated)} db: {shown}{more}.\n"
+            "Latin szoveg kozepen allo, teljesen nem-latin szo: olvasva magyarnak latszik, de "
+            "egyetlen keresesre sem talal. Idegen nyelvu IDEZET (tobb egymast koveto nem-latin "
+            "szo) es EGYBETUS szo szandekosan NEM lelet.\n"
         )
         sys.exit(2)
     sys.exit(0)
