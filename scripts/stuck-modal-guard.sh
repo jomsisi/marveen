@@ -567,8 +567,16 @@ run_guard() {
   # GROMZONEEDSAUTH1109: the Gromzo needs-auth cleanup in the pane, after the kill and the exports, right before claude
   # (scripts/gromzo-needs-auth-pane.sh). No helper (a half-updated tree): no step, the respawn as before.
   . "$INSTALL_DIR/scripts/gromzo-needs-auth-pane.sh" 2>/dev/null || gromzo_needs_auth_pane_step() { :; }
+  # MCPBATCHENV1212: the MCP startup-batch + UI tuning, from scripts/mcp-batch-env.sh -- the SAME list
+  # channels.sh builds its boot env from, not a copy. Until now this respawn brought the main session
+  # back with NONE of it (measured 2026-12-12: 1 of the 6 settings, CLAUDE_CODE_DISABLE_AGENT_VIEW),
+  # so the channel plugin could be starved out of the startup batch after a respawn, silently.
+  # No helper (a half-updated tree): the previous single export, so the respawn never loses the one
+  # setting it already had.
+  . "$INSTALL_DIR/scripts/mcp-batch-env.sh" 2>/dev/null || mcp_batch_env() { printf '%s' 'CLAUDE_CODE_DISABLE_AGENT_VIEW=1'; }
+  local MCP_BATCH_VARS; MCP_BATCH_VARS="$(mcp_batch_env "$STORE/channels-failures.log")"
   local GROMZO_NA_STEP; GROMZO_NA_STEP="$(gromzo_needs_auth_pane_step "$INSTALL_DIR" "$CHAN_ARG")"
-  local RESPAWN_CMD="export PATH=\"${FLEET_VENV_PREFIX}\$HOME/.local/bin:/opt/homebrew/bin:\$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin\" && export CLAUDE_CODE_DISABLE_AGENT_VIEW=1 && { [ \"\$(id -u)\" != 0 ] || export IS_SANDBOX=1; } && ${PANE_AUTH_SRC}${CFG_ENV}${PANE_AUTH_POST}${GROMZO_ENV}${GROMZO_NA_STEP}$CLAUDE_Q --dangerously-skip-permissions${SETTINGS_FLAG} ${MODEL_FLAG}${CHAN_ARG}"
+  local RESPAWN_CMD="export PATH=\"${FLEET_VENV_PREFIX}\$HOME/.local/bin:/opt/homebrew/bin:\$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin\" && export ${MCP_BATCH_VARS} && { [ \"\$(id -u)\" != 0 ] || export IS_SANDBOX=1; } && ${PANE_AUTH_SRC}${CFG_ENV}${PANE_AUTH_POST}${GROMZO_ENV}${GROMZO_NA_STEP}$CLAUDE_Q --dangerously-skip-permissions${SETTINGS_FLAG} ${MODEL_FLAG}${CHAN_ARG}"
 
   log "stuck modal not cleared by Escape -- respawn-pane $SESSION (respawn #$((count+1)))"
   # G: alert ONLY after the respawn-pane actually succeeds, so a failed respawn

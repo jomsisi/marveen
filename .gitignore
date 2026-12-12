@@ -252,6 +252,7 @@ scripts/*.sh
 # A ket blokk ket KULON allow-listat tart fenn; egy `!` sor csak a SAJAT szabalya utan ervenyes.
 # A hiba NEM volt nema (a `check-ignore` kiirta), de a `git add` nelkule csendben kihagyta volna
 # oket -- es a commit "sikeres" lett volna harom fajllal kevesebb.
+!scripts/mcp-batch-env.sh
 !scripts/homoglif-szandekos-ellenorzes.sh
 !scripts/frissites-eloproba.sh
 !scripts/unas-utanvet-havi-export.sh

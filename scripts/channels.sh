@@ -1237,7 +1237,11 @@ TMUX="$(command -v tmux)"
 # the one place the pane-scrape recovery could still misread it (the v1.15.0
 # dim-strip catches it on the recovery side, but killing it at the SOURCE on MAIN
 # too closes the gap end-to-end). Parity with the sub-agent launch.
-MCP_BATCH_ENV="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 CLAUDE_CODE_DISABLE_AGENT_VIEW=1 MCP_SERVER_CONNECTION_BATCH_SIZE=10 MCP_CONNECTION_NONBLOCKING=1 MCP_TIMEOUT=60000 && { [ \"\$(id -u)\" != 0 ] || export IS_SANDBOX=1; } && "
+# MCPBATCHENV1212: the value comes from scripts/mcp-batch-env.sh, so every main-launch path takes the
+# SAME list instead of a hand-copied one (the stuck-modal-guard respawn carried none of it). No helper
+# (a half-updated tree): no tuning, named in the log -- the boot goes on, as it did before 2026-06-26.
+. "$INSTALL_DIR/scripts/mcp-batch-env.sh" 2>/dev/null || mcp_batch_env() { { echo "$(date '+%Y-%m-%d %H:%M:%S') mcp-batch-env.sh MISSING -- main boot without MCP startup tuning" >> "$INSTALL_DIR/store/channels-failures.log"; } 2>/dev/null || true; }
+MCP_BATCH_ENV="export $(mcp_batch_env) && { [ \"\$(id -u)\" != 0 ] || export IS_SANDBOX=1; } && "
 
 # Resolve the main agent's model so we can pass --model explicitly. Without
 # --model claude-code falls back to its built-in default, which can drift
