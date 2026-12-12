@@ -141,41 +141,56 @@ const FOOTER_SHELL_TAIL_RX = new RegExp(
   String.raw`^\s*[\u23F5\u23F8]{1,2} (?:[A-Za-z][\w-]* ){1,3}on(?: \(shift\+tab to cycle\))? · ${FOOTER_COUNT}(?:(?: ·|,) ${FOOTER_COUNT})*\s*$`,
 )
 
+// PANEFOOTERQUOTE1114: how the LIVE footer line starts. Measured on Claude Code
+// 2.1.325 in six permission modes (manual, plan, accept edits, auto, don't ask,
+// bypass; 80 and 60 columns): two blanks, the mode glyph (one ⏸, or ⏵⏵), a blank.
+// The bare `? for shortcuts` footer of older builds starts with the hint itself.
+// A sentence that QUOTES the footer words (a message body, a log line, an echoed
+// command) does not start like this.
+const FOOTER_START_RX = /^\s*(?:[⏵⏸]{1,2} |\? for shortcuts)/
+
+function isLiveFooterLine(line: string): boolean {
+  return IDLE_FOOTER_RX.test(line) && FOOTER_START_RX.test(stripAllAnsi(line))
+}
+
 /**
- * Index of the live idle footer line, or -1. The single place that decides
- * what counts as a footer and WHICH line is the live one. Accepts the pane text
- * or its already-split lines (the fork's callers pass the text, upstream's the
- * lines; both resolve identically).
+ * Index of the idle footer line, or -1.
  *
- * Two shapes, deliberately asymmetric:
- *   - the weak shapes (tail-less `... on · 1 shell`, the tmux-clipped `…` form,
- *     the bare background-shell count): accepted ONLY as the last non-empty
- *     line, because without the chrome tail the string is weak enough to
- *     appear in prose or in a dialog's own hint.
- *   - strict (carries the tail): accepted anywhere, but resolved from the
- *     BOTTOM. A top-down search let a footer-looking line quoted in scrollback
- *     win the anchor, so the input-box scan ran above the live box: a pane
- *     holding unsubmitted text read 'idle' instead of 'typing' and the
- *     scheduler delivered on top of it (measured 2026-10-23 on a real
- *     capture-pane dump).
+ * PANEFOOTERQUOTE1114: the footer is looked for WHERE THE UI DRAWS IT, not on
+ * the first line of the pane that carries its words. Until this change the
+ * first matching line won, so a line that merely quoted the footer ("bypass
+ * permissions on (shift+tab to cycle)" in a message, `3 shells` in an old log
+ * line) became the footer: a parked message under it could not be read, a
+ * background-work count came from scrollback, and one such line above a real
+ * permission card made the pane read idle.
+ *   - With an input-box separator on screen (a column-0 rule): the footer is
+ *     the first line UNDER THE LAST separator that matches the footer pattern
+ *     AND starts like the live footer. Not "the line right under it": on the
+ *     quota wall a warning and a status line sit between the two.
+ *   - With no separator on screen: only the LAST non-empty line can be the
+ *     footer, under the same two tests.
+ *   - The tmux-clipped form and the bare background-shell tail
+ *     (VAGTECHIDLE1009) count ONLY as the last non-empty line, as before. A
+ *     dialog replaces the input box and footer, so its last line is the
+ *     dialog's own hint, never a clipped footer.
+ * Not solved here, and not solvable from the text: a line with the exact
+ * footer shape (same indent and glyph) inside a dialog card's body.
  */
 export function idleFooterIndex(input: string | string[]): number {
+  // FORK NOTE (v1.50.0 merge): the fork's callers pass the pane text, upstream's pass the lines;
+  // both resolve identically through this one resolver.
   const lines = Array.isArray(input) ? input : (input ? input.split('\n') : [])
-  if (lines.length === 0) return -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].trim()) continue
-    const l = lines[i]
-    // FORK NOTE (v1.43.0 merge): our own tail-less shape (IDLE_FOOTER_TAILLESS_RX, any text
-    // after `on · `) is NOT used as a footer here any more. Upstream's two narrower shapes
-    // (clipped `…` form, bare `· N shell(s)` count) cover the 2.1.309 incident and its tests
-    // refuse the wider lookalikes; the regex stays only as the shared mode-prefix reader.
-    if (FOOTER_TRUNCATED_RX.test(l) || FOOTER_SHELL_TAIL_RX.test(l)) return i
-    break
+  let last = lines.length - 1
+  while (last >= 0 && lines[last].trim() === '') last--
+  if (last < 0) return -1
+  let sep = last
+  while (sep >= 0 && !BOX_SEP_RX.test(lines[sep])) sep--
+  if (sep >= 0) {
+    for (let i = sep + 1; i <= last; i++) if (isLiveFooterLine(lines[i])) return i
+  } else if (isLiveFooterLine(lines[last])) {
+    return last
   }
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (IDLE_FOOTER_RX.test(lines[i])) return i
-  }
-  return -1
+  return FOOTER_TRUNCATED_RX.test(lines[last]) || FOOTER_SHELL_TAIL_RX.test(lines[last]) ? last : -1
 }
 
 /** Whether the pane shows a live idle footer. Superset of the old
@@ -183,6 +198,34 @@ export function idleFooterIndex(input: string | string[]): number {
  *  matching. */
 export function hasIdleFooter(input: string | string[]): boolean {
   return idleFooterIndex(input) >= 0
+}
+
+/**
+ * PANEFOOTEROUTSIDE1114: the live idle footer line, or null. The ONE footer
+ * anchor for consumers outside this module: channel-plugin-unlock calls it,
+ * and the two ports (scripts/stuck-modal-guard.sh `footer-line`,
+ * scripts/telegram-live-progress.py `live_footer_line`) re-implement exactly
+ * this over plain `capture-pane -p` text; a parity test runs all three over
+ * one corpus. Same lines as idleFooterIndex: no background-agent split, so a
+ * port does not need one (the footer sits above that block and under the last
+ * separator, where the search finds it).
+ */
+export function liveFooterLine(pane: string | null): string | null {
+  if (!pane) return null
+  const lines = pane.split('\n')
+  const idx = idleFooterIndex(lines)
+  return idx < 0 ? null : lines[idx]
+}
+
+/**
+ * PANEFOOTEROUTSIDE1114: true when a line on screen carries the footer words
+ * but no live footer is where the UI draws it -- a quoted footer above an open
+ * dialog, or a footer shape this module does not know. The stuck-session
+ * report names this cause instead of a bare 'unknown'.
+ */
+export function footerWordsOffAnchor(pane: string | null): boolean {
+  if (!pane || liveFooterLine(pane) !== null) return false
+  return pane.split('\n').some((line) => IDLE_FOOTER_RX.test(stripAllAnsi(line)))
 }
 
 /**
@@ -615,7 +658,10 @@ export function stripSessionTitleBanner(coloredPane: string): string {
 // cannot push a running turn back out of the live windows. COUNTING is stricter:
 // detectBackgroundAgents reports only when every row is a measured `◯` row, and
 // says nothing (null) otherwise.
-const BG_AGENT_MAIN_RX = /^\s+⏺ main\s*$/
+// PANEGLYPH1115: the header's bullet is Claude Code's platform bullet, `macos ? "⏺" : "●"` (U+23FA / U+25CF; read
+// from the 2.1.325 binary, the same switch already in 2.1.169), so a Linux host draws `  ● main`. Exactly these two,
+// no wider class: the rows keep their own strict `◯` check.
+const BG_AGENT_MAIN_RX = /^\s+[⏺●] main\s*$/
 const BG_AGENT_ROW_RX = /^\s+◯ \S/
 // The footer's lead: the mode words + `on`, then the shift+tab hint and/or the
 // first `·` segment; or the no-mode `? for shortcuts` footer.
@@ -726,9 +772,10 @@ const ERROR_BLOCK_LINES = 4
 export function detectsThinkingBlockError(pane: string): boolean {
   if (!pane) return false
   const lines = pane.split('\n')
-  // Footer resolved by the shared helper (bottom-up, see idleFooterIndex):
-  // a footer-looking line quoted in scrollback must not win the anchor.
-  const footerIdx = idleFooterIndex(pane)
+  // The live footer, found where the UI draws it (idleFooterIndex): a
+  // footer-looking line quoted in scrollback, or in the error text itself,
+  // must not win.
+  const footerIdx = idleFooterIndex(lines)
   if (footerIdx < 0) return false
   const start = Math.max(0, footerIdx - ERROR_LIVE_TAIL_LINES)
   const tail = lines.slice(start, footerIdx)
@@ -1336,7 +1383,10 @@ export function detectsHeldPeerMessage(pane: string): boolean {
   }
   const footerRegion = liveTailRegion(lines, LIVE_FOOTER_REGION_LINES)
   if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion)) return false
-  if (IDLE_FOOTER_RX.test(pane)) return false
+  // PANEFOOTERQUOTE1114: only the LIVE footer vetoes. The footer words quoted
+  // anywhere on the pane used to veto too, so a held message whose text (or the
+  // scrollback above it) carried them was never reported.
+  if (hasIdleFooter(lines)) return false
   return HELD_PEER_MESSAGE_RX.test(pane)
 }
 
@@ -1582,21 +1632,25 @@ export interface DetectPaneStateOptions {
 // Code renders when no mode is switched on -- i.e. it asks about everything.
 export function detectPermissionMode(pane: string): string | null {
   if (!pane || !pane.trim()) return null
-  const m = pane.match(
-    /((?:[A-Za-z][\w-]* ){1,3})on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents))/,
+  // PANEFOOTERQUOTE1114: read the mode from the LIVE footer line only. Matching
+  // the whole pane returned the mode of the first line that quoted a footer.
+  const lines = pane.split('\n')
+  const idx = idleFooterIndex(lines)
+  if (idx < 0) return null
+  const footer = lines[idx]
+  // PANEFOOTEROUTSIDE1114: measured on Claude Code 2.1.325 -- the manual footer
+  // is `⏸ manual mode on · ? for shortcuts` (its tail is the shortcuts hint, so
+  // it used to fall through to 'default'), and the apostrophe of `don't ask on`
+  // cut the phrase to 't ask'. Both now read as the words the footer shows.
+  const m = footer.match(
+    /((?:[A-Za-z][\w'-]* ){1,3})on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents|\? for shortcuts))/,
   )
   if (m) return m[1].trim()
-  // Tail-less footer (`... on · 1 shell`): same literal the footer resolver
-  // uses, and same position rule -- only the last non-empty line qualifies.
-  // Without this the dashboard showed NO permission mode for every pane with
-  // a background shell, which is exactly the field that exists to surface an
-  // ask-first mode (the 2026-07-27 incident above).
-  const idx = idleFooterIndex(pane)
-  if (idx >= 0) {
-    const tailless = pane.split('\n')[idx]?.match(IDLE_FOOTER_TAILLESS_RX)
-    if (tailless) return tailless[1].trim()
-  }
-  return /\? for shortcuts/.test(pane) ? 'default' : null
+  // FORK NOTE (v1.50.0 merge): the tail-less footer (`... on · 1 shell`) still shows its mode, as before
+  // (the 2026-07-27 incident: no permission mode for a pane with a background shell).
+  const tailless = footer.match(IDLE_FOOTER_TAILLESS_RX)
+  if (tailless) return tailless[1].trim()
+  return /\? for shortcuts/.test(footer) ? 'default' : null
 }
 
 export function detectPaneState(
@@ -1751,7 +1805,9 @@ export function idleConsideringDimGhost(plain: string, dimStripped: string | nul
 // Anchor on the LAST TWO box separators (/^\u2500{10,}/) and treat the span
 // between them as the input box ONLY when its first non-empty row starts with
 // the \u276F prompt -- otherwise a pair of scrollback rules would be mis-read.
-function liveInputBoxFooterless(lines: string[]): string | null {
+interface InputBoxBounds { topSep: number; bottomSep: number }
+
+function liveInputBoxBoundsFooterless(lines: string[]): InputBoxBounds | null {
   const seps: number[] = []
   for (let i = 0; i < lines.length; i++) {
     if (BOX_SEP_RX.test(lines[i])) seps.push(i)
@@ -1762,13 +1818,14 @@ function liveInputBoxFooterless(lines: string[]): string | null {
   const inner = lines.slice(topSep + 1, bottomSep)
   const firstNonEmpty = inner.find(l => l.trim().length > 0)
   if (firstNonEmpty == null || !/^\s*\u276F/.test(firstNonEmpty)) return null
-  return inner.join('\n')
+  return { topSep, bottomSep }
 }
 
-function liveInputBox(pane: string): string | null {
-  const lines = pane.split('\n')
-  const footerIdx = idleFooterIndex(pane)
-  if (footerIdx < 0) return liveInputBoxFooterless(lines)
+// The live input box as separator-line indices -- the one place the box is
+// located; liveInputBox() and paneTurnInFlight() both read it.
+function liveInputBoxBounds(lines: string[]): InputBoxBounds | null {
+  const footerIdx = idleFooterIndex(lines)
+  if (footerIdx < 0) return liveInputBoxBoundsFooterless(lines)
   let bottomSep = -1
   for (let i = footerIdx - 1; i >= 0; i--) {
     if (BOX_SEP_RX.test(lines[i])) { bottomSep = i; break }
@@ -1779,7 +1836,13 @@ function liveInputBox(pane: string): string | null {
     if (BOX_SEP_RX.test(lines[i])) { topSep = i; break }
   }
   if (topSep < 0) return null
-  return lines.slice(topSep + 1, bottomSep).join('\n')
+  return { topSep, bottomSep }
+}
+
+function liveInputBox(pane: string): string | null {
+  const lines = pane.split('\n')
+  const box = liveInputBoxBounds(lines)
+  return box == null ? null : lines.slice(box.topSep + 1, box.bottomSep).join('\n')
 }
 
 // Marker strings from prompt-safety.ts preambles. We do NOT import them
@@ -2118,6 +2181,41 @@ export function stuckInputSignature(pane: string): string | null {
   return sig.length > 0 ? sig : null
 }
 
+// Is a turn in flight on this pane, judged with the input box's HEIGHT taken
+// out of the measurement?
+//
+// detectPaneState() looks for the live spinner / token counter in a window
+// counted from the BOTTOM of the pane (BUSY_LIVE_REGION_LINES). The spinner
+// renders just ABOVE the input box, so every row the box grows pushes it one
+// line further up -- and a parked multi-row message pushes it out of the
+// window. The pane then reads 'typing' while the agent is working. Measured
+// 2026-09-11 on agent-cortex-router: the turn counter 13 lines from the
+// bottom, the pane classified 'typing' (parked inter-agent notices there
+// render 6-7 box rows).
+//
+// This scans the same window, for the same indicators, on a copy of the pane
+// with the input box collapsed to its first row -- exactly what
+// detectPaneState would see if the parked text were one line long. It widens
+// nothing a one-row box does not already have: a stale counter scrolled above
+// real output stays outside, as before.
+//
+// Deliberately NOT folded into detectPaneState: that verdict routes delivery
+// and scheduling for every agent. This answers the stuck-input watchers' own
+// question -- is the parked text waiting out a live turn? -- and gates only
+// their recovery and their alerts.
+export function paneTurnInFlight(pane: string): boolean {
+  if (!pane || !pane.trim()) return false
+  if (detectPaneState(pane) === 'busy') return true
+  const lines = pane.split('\n')
+  const box = liveInputBoxBounds(lines)
+  // One row (or none) inside the box: nothing to collapse, and detectPaneState
+  // already saw exactly this geometry.
+  if (box == null || box.bottomSep - box.topSep <= 2) return false
+  const collapsed = [...lines.slice(0, box.topSep + 2), ...lines.slice(box.bottomSep)]
+  const busyRegion = liveTailRegion(collapsed, BUSY_LIVE_REGION_LINES)
+  return BUSY_INDICATORS.some(rx => rx.test(busyRegion))
+}
+
 // A stable signature of a PARKED `[Pasted text #N]` placeholder sitting in the
 // live input box that the trailing Enter never submitted, or null when there is
 // no such stuck paste. The paste-placeholder sibling of stuckInputSignature().
@@ -2227,7 +2325,8 @@ const MACHINE_ORIGIN_PREFIXES = [
   /^SCHEDULED TASK NOTICE/,
   /^<scheduled-task[\s>]/,
   /^TEAM MEMBER NOTICE/,
-  /^\[Uzenet @/,
+  // `\\?`: the typed header carries a backslash before the at-sign (ENVATLEAK1114, pane-text.ts).
+  /^\[Uzenet \\?@/,
   /^<channel\s+source="plugin:/,
 ] as const
 
@@ -2511,12 +2610,15 @@ const NO_STUCK_INPUT: StuckInputState = {
  * @param prev        Previously persisted state for this session.
  * @param now         Current clock (ms).
  * @param thresholds  Confirm / dedup / maxAttempts knobs.
+ * @param opts        turnInFlight: the parked text is waiting out a live turn
+ *                    (paneTurnInFlight) -- hold without spending an attempt.
  */
 export function decideStuckInputRecovery(
   parkedSig: string | null,
   prev: StuckInputState,
   now: number,
   thresholds: StuckInputThresholds,
+  opts: { turnInFlight?: boolean } = {},
 ): StuckInputDecision {
   // Nothing parked: end any active spell.
   if (parkedSig === null) {
@@ -2531,6 +2633,14 @@ export function decideStuckInputRecovery(
   // now would drive the deltas negative and stall. Restart the spell.
   if (now < prev.firstSeenAt || (prev.lastRecoverAt !== null && now < prev.lastRecoverAt)) {
     return { recover: false, next: { parkedSig, firstSeenAt: now, lastRecoverAt: null, attempts: 0 } }
+  }
+  // Parked behind a live turn (paneTurnInFlight): the text is waiting for the
+  // turn to end, not wedged. Hold the spell exactly as it is -- no keystroke
+  // into a working pane, and no attempt spent, so the retry budget (and the
+  // give-up alerts that read it) counts real recovery moves only. firstSeenAt
+  // is kept, so how long the text has waited stays measurable.
+  if (opts.turnInFlight) {
+    return { recover: false, next: { ...prev } }
   }
   // Retry budget spent: hold without acting.
   if (prev.attempts >= thresholds.maxAttempts) {

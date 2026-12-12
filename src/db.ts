@@ -1218,6 +1218,11 @@ export function initDatabase(dbPathOverride?: string): void {
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN remote_ref TEXT') } catch { /* exists */ }
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN requeued_at INTEGER') } catch { /* exists */ }
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN requeue_skipped_at INTEGER') } catch { /* exists */ }
+  // REPLAYNOENVELOPE1114: set (together with requeued_at) only by requeueDeliveredOpenForAgent, when a row that
+  // was delivered before is put back to pending after the recipient's session was restarted. The envelope reads it
+  // to say "this is a redelivery". It is the explicit flag on purpose: delivered_at cannot tell, because the pull
+  // path (claimPendingForAgent) overwrites delivered_at before it wraps. NULL for every other row.
+  try { db.exec('ALTER TABLE agent_messages ADD COLUMN redelivered_at INTEGER') } catch { /* exists */ }
   // UNBLOCKS925: the one named case besides STOP/urgent that may reach a busy pane. NULL for every older row and for
   // every row whose sender did not ask; the only stored value is 'unblocks' (src/web/unblocks-interrupt.ts). Unlike
   // urgent, the flag is the main agent's own explicit field on POST /api/messages, never inferred from the text.
@@ -1580,6 +1585,39 @@ export function initDatabase(dbPathOverride?: string): void {
   `)
   db.exec(`CREATE INDEX IF NOT EXISTS idx_config_change_log_key ON config_change_log(key, created_at)`)
 
+  // --- Support access (SUPPORTKULCS1109, PR1b 2b-2) ---
+  // One row per enabling of support standby (terv-v7 3.7). Never a token, a code
+  // or an address: the grant id, the consent the owner gave, the key names.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS support_consents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grant_id TEXT NOT NULL UNIQUE,
+      consent_version INTEGER NOT NULL,
+      consent_at TEXT NOT NULL,
+      locale TEXT,
+      key_names TEXT NOT NULL,
+      created_via TEXT NOT NULL CHECK (created_via IN ('button', 'command')),
+      actor TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      revoked_via TEXT CHECK (revoked_via IS NULL OR revoked_via IN ('button', 'command', 'external', 'replaced', 'security_reset', 'password_change', 'user_delete', 'tampered'))
+    )
+  `)
+  // Which text the owner agreed to: the sha256 of that version's approved text (RUFLOIDEAS1115, Samu 79440).
+  // NULL on the rows written before this column, and for a version without an approved text.
+  // And in which language the owner saw it ('hu' or 'en'; Mira 79456): the sha256 is of that language's text.
+  const consentCols = (db.prepare('PRAGMA table_info(support_consents)').all() as { name: string }[]).map((c) => c.name)
+  if (!consentCols.includes('consent_sha256')) db.exec('ALTER TABLE support_consents ADD COLUMN consent_sha256 TEXT')
+  if (!consentCols.includes('consent_lang')) db.exec("ALTER TABLE support_consents ADD COLUMN consent_lang TEXT CHECK (consent_lang IS NULL OR consent_lang IN ('hu', 'en'))")
+  // The support password bucket (Dani 78357, Q4): one row, the state as JSON, kept over a restart.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS support_password_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      state TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `)
+
   // --- Store File Audit (fs-watch events on store/) ---
   // Records every write/rename in the store/ directory. Content is NEVER
   // stored -- only path, event type and file size. Sensitive files
@@ -1773,6 +1811,45 @@ export function initDatabase(dbPathOverride?: string): void {
     try { db.exec(`ALTER TABLE approval_slack_posts ADD COLUMN ${col}`) } catch { /* already exists */ }
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_slack_posts_decided_by ON approval_slack_posts(channel, decided_by_ts) WHERE decided_by_ts IS NOT NULL')
+  // TEAMSAPPROVECARD1118: the Teams approval card the SERVER posted for one request (web/approval-teams-card.ts).
+  // conversation_id + activity_id name the posted card, so a click counts only on that card; owner_aad is a snapshot of
+  // TEAMS_OWNER_AAD_OBJECT_ID at posting; content_hash is the request's anchor the card showed; nonce_sha256 is the hash
+  // of the one-time value only the card carries. decided_at closes the row once; decided_activity_id / decided_by_aad
+  // are the audit of the click that decided (the request itself gets resolved_by = 'teams_card').
+  // AGENTCREATEPR2-1119: the stored spec behind an agent_create approval. spec_json is the canonical JSON the owner was
+  // shown (the text is rendered from it) and content_hash its sha256, equal to the approvals row's. The consumer stamps
+  // consumed_at in the same transaction as the approval's consume, then the outcome. A security table.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_create_specs (
+      approval_id TEXT PRIMARY KEY,
+      spec_json TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      requested_at INTEGER NOT NULL,
+      consumed_at INTEGER,
+      created_agent TEXT,
+      outcome TEXT,
+      outcome_at INTEGER
+    )
+  `)
+  // A security table: the db-write-gate denies an agent's write on it, like approvals.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_teams_cards (
+      approval_id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      activity_id TEXT NOT NULL,
+      owner_aad TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      nonce_sha256 TEXT NOT NULL,
+      card_sha256 TEXT NOT NULL,
+      lang TEXT NOT NULL,
+      posted_at INTEGER NOT NULL,
+      decided_at INTEGER,
+      decision TEXT,
+      decided_activity_id TEXT,
+      decided_by_aad TEXT
+    )
+  `)
   // Every consume call leaves a row here, the refused ones too: a second send
   // attempt on a used approval is exactly the event worth seeing afterwards.
   // consumed_backfill is for a one-off data fix of rows a past send never
@@ -1842,6 +1919,11 @@ export function initDatabase(dbPathOverride?: string): void {
       disabled INTEGER NOT NULL DEFAULT 0
     )
   `)
+  // DOCKERHTTPS1119: whether the login's TOTP second factor is on. The secret lives in store/.dashboard-totp.json
+  // (0600); this flag is the record that it EXISTS, in a table the agent DB-write gate protects, so deleting or
+  // emptying that file cannot turn the second factor off: the login fails closed (503) instead.
+  const dashUserCols = (db.prepare('PRAGMA table_info(dashboard_users)').all() as { name: string }[]).map((c) => c.name)
+  if (!dashUserCols.includes('totp_enabled')) db.exec('ALTER TABLE dashboard_users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0')
   // Browser login sessions. NOT named `sessions` -- that table already maps
   // Telegram chats to Claude session ids. Only sha256(session_id) is stored, so
   // a DB leak does not hand out live sessions. Rows survive dashboard restarts;
@@ -2032,16 +2114,18 @@ export interface DashboardUser {
   created_at: number
   updated_at: number
   disabled: number
+  /** DOCKERHTTPS1119: 1 while the TOTP second factor is on (the secret itself is in store/.dashboard-totp.json). */
+  totp_enabled: number
 }
 
-export type DashboardUserPublic = Omit<DashboardUser, 'password_hash'>
+export type DashboardUserPublic = Omit<DashboardUser, 'password_hash' | 'totp_enabled'>
 
 export function createDashboardUser(username: string, passwordHash: string): DashboardUser {
   const now = Math.floor(Date.now() / 1000)
   const info = db
     .prepare('INSERT INTO dashboard_users (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)')
     .run(username, passwordHash, now, now)
-  return { id: Number(info.lastInsertRowid), username, password_hash: passwordHash, created_at: now, updated_at: now, disabled: 0 }
+  return { id: Number(info.lastInsertRowid), username, password_hash: passwordHash, created_at: now, updated_at: now, disabled: 0, totp_enabled: 0 }
 }
 
 export function getDashboardUser(username: string): DashboardUser | undefined {
@@ -2067,6 +2151,12 @@ export function countDashboardUsers(includeDisabled = false): number {
 export function updateDashboardUserPassword(userId: number, passwordHash: string): void {
   db.prepare('UPDATE dashboard_users SET password_hash = ?, updated_at = ? WHERE id = ?')
     .run(passwordHash, Math.floor(Date.now() / 1000), userId)
+}
+
+/** DOCKERHTTPS1119: the record that the TOTP second factor is on for this user (see dashboard-totp.ts). */
+export function setDashboardUserTotpEnabled(userId: number, enabled: boolean): void {
+  db.prepare('UPDATE dashboard_users SET totp_enabled = ?, updated_at = ? WHERE id = ?')
+    .run(enabled ? 1 : 0, Math.floor(Date.now() / 1000), userId)
 }
 
 export function deleteDashboardUser(username: string): boolean {
@@ -2805,8 +2895,9 @@ export function updateMemory(id: number, content: string, category?: string, age
   // live and stay correct, while hybridSearch keeps fusing the stale vector's
   // ranking in. Dropping it to NULL hands the row back to backfillEmbeddings,
   // which processes exactly `WHERE embedding IS NULL` and is therefore
-  // idempotent and resumable. Deliberately NOT regenerating here: that would
-  // put a synchronous Ollama call in the path of a DB write.
+  // idempotent and resumable. Deliberately NOT regenerating synchronously here:
+  // that would put an Ollama call in the path of a DB write. The asynchronous
+  // re-embed after the write (REEMBEDONUPDATE1117, below) fills it in.
   //
   // The trigger is the embedded TEXT changing, which is content AND keywords:
   // both saveAgentMemory and backfillEmbeddings embed `content + ' ' + keywords`,
@@ -2817,7 +2908,8 @@ export function updateMemory(id: number, content: string, category?: string, age
   // resends the unchanged body on a category-only edit), so presence alone says
   // nothing about a change.
   const keywordsChanged = keywords !== undefined && (before?.keywords ?? null) !== keywords
-  if (before && (before.content !== content || keywordsChanged)) {
+  const embeddedTextChanged = !!before && (before.content !== content || keywordsChanged)
+  if (embeddedTextChanged) {
     sets.push('embedding = NULL')
     sets.push('embedding_model = NULL')
   }
@@ -2840,6 +2932,17 @@ export function updateMemory(id: number, content: string, category?: string, age
     } else {
       if (before?.agent_id) memoryCacheInvalidate(before.agent_id)
       if (agentId && agentId !== before?.agent_id) memoryCacheInvalidate(agentId)
+    }
+    // REEMBEDONUPDATE1117: re-embed the new text right away, fire-and-forget,
+    // the same way saveAgentMemory does. Without this the row stayed NULL until
+    // the next backfill (the nightly Dream Engine round), so for up to a day
+    // the vector half of hybrid search could not see a freshly edited memory.
+    // It stays off the write path: scheduleEmbedding never blocks, a backend
+    // outage just leaves the NULL for backfill as before, and its UPDATE is
+    // guarded by `content = ? AND keywords IS ?`, so a slow reply for text
+    // that has been edited again in the meantime is discarded, not stored.
+    if (embeddedTextChanged) {
+      scheduleEmbedding(id, content, keywords !== undefined ? keywords : (before?.keywords ?? undefined))
     }
   }
   return changed
@@ -3488,7 +3591,8 @@ export function getKanbanCard(id: string): KanbanCard | undefined {
 // WHAT THIS CHANGES ABOUT THE DATA. After this, a parent's updated_at means "something happened on
 // this THREAD", not "this card was written". Every reader of that column inherits the new meaning;
 // the ones that existed when this landed are listed in the card (68763e8f) and in
-// correlateWithKanban(), which had to be taught the difference.
+// correlateWithKanban(), which had to be taught the difference (that function is gone since DBSIZE1111: the
+// token rows' card now comes from kanban_card_events at read time, not from updated_at).
 //
 // WHAT IS DELIBERATELY NOT HERE, AND HOW FAR THAT HOLDS. Archive, unarchive and delete do NOT
 // bubble up: those tidy a thread rather than advance it, and a parent that looks "active" because
@@ -5045,6 +5149,9 @@ export interface AgentMessage {
   // UNBLOCKS925: 'unblocks' when the main agent flagged the row as releasing a blocker of the recipient's current
   // work; null or absent otherwise. Optional in the type for the same reason as urgent.
   affects_current_work?: string | null
+  // REPLAYNOENVELOPE1114: when requeueDeliveredOpenForAgent put this delivered row back to pending (see the
+  // migration). Optional in the type for the same reason as urgent; null on every row it did not touch.
+  redelivered_at?: number | null
 }
 
 export function createAgentMessage(
@@ -5083,6 +5190,7 @@ export function createAgentMessage(
     priority,
     remote_ref: remoteRef,
     affects_current_work: affectsCurrentWork,
+    redelivered_at: null,
   }
 }
 
@@ -5448,7 +5556,7 @@ export function claimPendingForAgent(toAgent: string, limit: number): AgentMessa
          ORDER BY ${rank.sql} DESC, created_at ASC, id ASC
          LIMIT ?
        )
-     RETURNING id, from_agent, to_agent, content, status, result, created_at, delivered_at, seen_at, completed_at, priority, urgent, stop_authorized`,
+     RETURNING id, from_agent, to_agent, content, status, result, created_at, delivered_at, seen_at, completed_at, priority, urgent, stop_authorized, redelivered_at`,
   ).all(now, now, toAgent, ...rank.params, limit) as AgentMessage[]
   // RETURNING row order is unspecified; restore the delivery order (card ad771121: high first, then
   // FIFO with id as the tiebreaker for same-second inserts).
@@ -5492,6 +5600,11 @@ export function cardAnchors(content: string | null | undefined): string[] {
   return anchors
 }
 
+// REPLAYNOENVELOPE1114: the SQL guard both requeue selectors share. A stop or an urgent message only means
+// something at the time it was sent, so neither selector ever puts one back. Unqualified on purpose: it is used in
+// the selectors' outer WHERE (one table there, so the columns are the row's own) and in their guarded UPDATEs.
+export const REQUEUE_NEVER_STOP_OR_URGENT_SQL = 'stop_authorized = 0 AND urgent = 0'
+
 // Put an agent's messages that were abandoned while its session was down back
 // in its queue. Each row is revived at most once (requeued_at), so a row that
 // is abandoned again stays failed and does not re-notify. A row carrying a
@@ -5509,24 +5622,20 @@ export function cardAnchors(content: string | null | undefined): string[] {
 // The rows themselves go back to 'pending' (not copies), so delivery shows
 // their real age. Returns the requeued ids, oldest first.
 export function requeueAbandonedForAgent(agent: string, opts: RequeueAbandonedOpts = {}): number[] {
-  const maxAgeSec = opts.maxAgeSec ?? 24 * 3600
-  const cap = opts.cap ?? 20
-  const now = opts.now ?? Math.floor(Date.now() / 1000)
-  if (cap <= 0 || maxAgeSec <= 0) return []
-  return db.transaction(() => {
+  type AbandonedRow = { id: number; from_agent: string; content: string | null; since_ts: number }
+  return requeueWithCap<AbandonedRow>(agent, opts, 24 * 3600, 'abandoned messages over the requeue cap stay failed', (now, since) => {
     const rows = db.prepare(
       `SELECT m.id, m.from_agent, m.content, COALESCE(m.completed_at, m.created_at) AS since_ts FROM agent_messages m
        WHERE m.to_agent = ? AND m.status = 'failed' AND m.result = ? AND m.created_at >= ?
          AND m.requeued_at IS NULL AND m.requeue_skipped_at IS NULL AND m.delivered_at IS NULL
-         -- a stop or an urgent message only means something at the time it was sent, so it is never revived
-         AND m.stop_authorized = 0 AND m.urgent = 0
+         AND ${REQUEUE_NEVER_STOP_OR_URGENT_SQL}
          AND NOT EXISTS (
            SELECT 1 FROM agent_messages n
            WHERE n.from_agent = m.from_agent AND n.to_agent = m.to_agent
              AND n.id > m.id AND n.created_at >= COALESCE(m.completed_at, m.created_at)
          )
        ORDER BY m.created_at DESC, m.id DESC`
-    ).all(agent, ABANDONED_SESSION_ABSENT, now - maxAgeSec) as { id: number; from_agent: string; content: string | null; since_ts: number }[]
+    ).all(agent, ABANDONED_SESSION_ABSENT, since) as AbandonedRow[]
     // The card-anchor half of "moved on". instr, not LIKE: LIKE is
     // case-insensitive for ASCII in SQLite, and [abcdef1234] is a different
     // card from [ABCDEF1234].
@@ -5539,22 +5648,109 @@ export function requeueAbandonedForAgent(agent: string, opts: RequeueAbandonedOp
     const skip = db.prepare(
       "UPDATE agent_messages SET requeue_skipped_at = ? WHERE id = ? AND status = 'failed' AND result = ? AND requeued_at IS NULL AND requeue_skipped_at IS NULL AND delivered_at IS NULL"
     )
-    const kept: number[] = []
-    const skipped: number[] = []
-    for (const m of rows) {
+    return {
+      rows,
       // an anchor-blocked row is neither revived nor marked: the cap must
       // count only rows the sender has NOT moved on from
-      if (cardAnchors(m.content).some(a => anchorSentOn.get(m.from_agent, m.id, m.since_ts, a))) continue
+      exclude: (m) => cardAnchors(m.content).some(a => anchorSentOn.get(m.from_agent, m.id, m.since_ts, a)),
+      revive: (m) => revive.run(now, m.id, ABANDONED_SESSION_ABSENT).changes === 1,
+      skip: (m) => skip.run(now, m.id, ABANDONED_SESSION_ABSENT).changes === 1,
+    }
+  })
+}
+
+// What a selector hands the shared cap loop: its base set NEWEST FIRST, an optional per-row exclusion (a row
+// excluded is neither revived nor marked, and does not count against the cap), and its two guarded writes, each
+// returning true only when it changed the row.
+interface RequeuePlan<R extends { id: number }> {
+  rows: R[]
+  exclude?: (row: R) => boolean
+  revive: (row: R) => boolean
+  skip: (row: R) => boolean
+}
+
+// The part requeueAbandonedForAgent and requeueDeliveredOpenForAgent share: the options defaulting and guard
+// (nothing at all for cap <= 0 or maxAgeSec <= 0), one transaction, and the cap loop: of the selected rows the newest
+// `cap` are revived, every remaining one is marked skipped (requeue_skipped_at) for good, one info line names the
+// skipped ids, and the revived ids come back OLDEST first. `build` gets `now` and the window start (now - maxAgeSec)
+// and runs inside the transaction.
+function requeueWithCap<R extends { id: number }>(
+  agent: string,
+  opts: RequeueAbandonedOpts,
+  defaultMaxAgeSec: number,
+  skippedLogMsg: string,
+  build: (now: number, since: number) => RequeuePlan<R>,
+): number[] {
+  const maxAgeSec = opts.maxAgeSec ?? defaultMaxAgeSec
+  const cap = opts.cap ?? 20
+  const now = opts.now ?? Math.floor(Date.now() / 1000)
+  if (cap <= 0 || maxAgeSec <= 0) return []
+  return db.transaction(() => {
+    const plan = build(now, now - maxAgeSec)
+    const kept: number[] = []
+    const skipped: number[] = []
+    for (const m of plan.rows) {
+      if (plan.exclude?.(m)) continue
       if (kept.length < cap) {
-        if (revive.run(now, m.id, ABANDONED_SESSION_ABSENT).changes === 1) kept.push(m.id)
-      } else if (skip.run(now, m.id, ABANDONED_SESSION_ABSENT).changes === 1) {
+        if (plan.revive(m)) kept.push(m.id)
+      } else if (plan.skip(m)) {
         skipped.push(m.id)
       }
     }
-    if (skipped.length) logger.info({ agent, skipped: skipped.length, ids: skipped }, 'abandoned messages over the requeue cap stay failed')
+    if (skipped.length) logger.info({ agent, skipped: skipped.length, ids: skipped }, skippedLogMsg)
     // Selected newest first by created_at; hand them back oldest first.
     return kept.reverse()
   })()
+}
+
+export type RequeueDeliveredOpenOpts = RequeueAbandonedOpts
+
+// REPLAYNOENVELOPE1114: after a sub-agent's session was restarted (scripts/watchdog.sh, through
+// POST /api/agents/:name/redeliver-open), put the rows the old session was handed and did not close back in the
+// queue, so the router delivers them again through its normal envelope. The row set:
+// delivered, not completed, created inside the window (2 hours by default, the old replay script's window), not
+// from `system` (an old directive must never reach a fresh session again), never put back before by either
+// selector (requeued_at, requeue_skipped_at), and not a stop or urgent row.
+// seen_at is NOT looked at, on purpose (review of #2755): the watchdog starts a FRESH session, with no
+// conversation to continue, so a seen mark only says the row reached a transcript that is gone. A row the old
+// session saw and was still working on is exactly the one that must come back; with a seen filter the usual case
+// would put nothing back (measured on the live queue that day: the open delivered rows of two hours were all
+// seen). The row keeps its old seen_at (it is set once), so after this the mark refers to the previous session.
+// The contract: every row put back is flagged (redelivered_at, shown in the envelope), goes back at most once,
+// and a closed row is never touched.
+// Of these the newest `cap` (20 by default) go back to 'pending' with requeued_at and redelivered_at set to now;
+// delivered_at stays as it was (the router overwrites it when it delivers). Each UPDATE repeats the guards, so a row
+// that changed in the meantime is left alone. The rest are marked requeue_skipped_at. Once per row: a second call
+// puts nothing back. Returns the ids put back, oldest first.
+//
+// DELIBERATE DIFFERENCE from requeueAbandonedForAgent: the "sender has moved on" exclusion (a newer message from
+// the same sender to the same recipient, or a newer message carrying the row's card anchor) is NOT applied here.
+// In the abandoned case the sender was told the handoff failed, so a newer message means it re-sent. Here the
+// sender was told nothing; a newer message is just the next message of the conversation, and dropping the earlier
+// one would lose it silently. Supersession is shown to the reader by the existing freshness note instead.
+export function requeueDeliveredOpenForAgent(agent: string, opts: RequeueDeliveredOpenOpts = {}): number[] {
+  return requeueWithCap(agent, opts, 2 * 3600, 'delivered open messages over the redelivery cap are not put back', (now, since) => {
+    const rows = db.prepare(
+      `SELECT m.id FROM agent_messages m
+       WHERE m.to_agent = ? AND m.status = 'delivered' AND m.completed_at IS NULL
+         AND m.created_at >= ? AND m.from_agent != 'system'
+         AND m.requeued_at IS NULL AND m.requeue_skipped_at IS NULL
+         AND ${REQUEUE_NEVER_STOP_OR_URGENT_SQL}
+       ORDER BY m.created_at DESC, m.id DESC`
+    ).all(agent, since) as { id: number }[]
+    const guards = `status = 'delivered' AND completed_at IS NULL AND from_agent != 'system' AND requeued_at IS NULL AND requeue_skipped_at IS NULL AND ${REQUEUE_NEVER_STOP_OR_URGENT_SQL}`
+    const revive = db.prepare(
+      `UPDATE agent_messages SET status = 'pending', requeued_at = ?, redelivered_at = ? WHERE id = ? AND ${guards}`
+    )
+    const skip = db.prepare(
+      `UPDATE agent_messages SET requeue_skipped_at = ? WHERE id = ? AND ${guards}`
+    )
+    return {
+      rows,
+      revive: (m) => revive.run(now, now, m.id).changes === 1,
+      skip: (m) => skip.run(now, m.id).changes === 1,
+    }
+  })
 }
 
 // Close a message that is still OPEN (pending or delivered), atomically: the
@@ -5964,8 +6160,13 @@ export function appendTaskRun(name: string, agent: string, status = 'fired'): nu
   return Number(info.lastInsertRowid)
 }
 
-/** How a run ENDED. Distinct from `status`, which is how it was dispatched. */
-export type TaskRunOutcome = 'done' | 'abandoned' | 'lost' | 'interrupted'
+/**
+ * How a run ENDED. Distinct from `status`, which is how it was dispatched.
+ * 'unauth' (DOCKERUNAUTHRUN1118): the session took the prompt and went idle, but its only reply was Claude Code's
+ * "Not logged in" authentication error, so nothing ran. Not 'done': duration statistics and once-task success
+ * filter on 'done' and must not count it.
+ */
+export type TaskRunOutcome = 'done' | 'abandoned' | 'lost' | 'interrupted' | 'unauth'
 
 /**
  * Close a run. Idempotent by design: the WHERE clause refuses to overwrite an
@@ -7234,6 +7435,69 @@ export interface ConfigChangeLogRow {
   created_at: number
 }
 
+// --- Support access (SUPPORTKULCS1109) ---
+export type SupportRevokedVia = 'button' | 'command' | 'external' | 'replaced' | 'security_reset' | 'password_change' | 'user_delete' | 'tampered'
+
+export interface SupportConsentRow {
+  id: number
+  grant_id: string
+  consent_version: number
+  consent_sha256: string | null
+  consent_lang: 'hu' | 'en' | null
+  consent_at: string
+  locale: string | null
+  key_names: string
+  created_via: 'button' | 'command'
+  actor: string
+  created_at: number
+  revoked_at: number | null
+  revoked_via: SupportRevokedVia | null
+}
+
+/** One enabling. A second row for the same grant id is not written (the first stays). True when a row was written. */
+export function insertSupportConsent(row: {
+  grantId: string
+  consentVersion: number
+  consentSha256: string | null
+  consentLang: 'hu' | 'en' | null
+  consentAt: string
+  locale: string | null
+  keyNames: readonly string[]
+  createdVia: 'button' | 'command'
+  actor: string
+}): boolean {
+  const info = db.prepare(
+    'INSERT OR IGNORE INTO support_consents (grant_id, consent_version, consent_sha256, consent_lang, consent_at, locale, key_names, created_via, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(row.grantId, row.consentVersion, row.consentSha256, row.consentLang, row.consentAt, row.locale, row.keyNames.join(','), row.createdVia, row.actor, Math.floor(Date.now() / 1000))
+  return info.changes === 1
+}
+
+/** Close every open consent row (standby went off). Returns how many rows it closed. */
+export function revokeOpenSupportConsents(via: SupportRevokedVia): number {
+  return db.prepare('UPDATE support_consents SET revoked_at = ?, revoked_via = ? WHERE revoked_at IS NULL').run(Math.floor(Date.now() / 1000), via).changes
+}
+
+export function listSupportConsents(limit = 50): SupportConsentRow[] {
+  return db.prepare('SELECT * FROM support_consents ORDER BY created_at DESC, id DESC LIMIT ?').all(limit) as SupportConsentRow[]
+}
+
+/** The stored support password state, parsed; undefined when there is none yet, null when it does not parse. */
+export function loadSupportPasswordStateRaw(): unknown {
+  const row = db.prepare('SELECT state FROM support_password_state WHERE id = 1').get() as { state: string } | undefined
+  if (row === undefined) return undefined
+  try {
+    return JSON.parse(row.state)
+  } catch {
+    return null
+  }
+}
+
+export function saveSupportPasswordState(state: object): void {
+  db.prepare(
+    'INSERT INTO support_password_state (id, state, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
+  ).run(JSON.stringify(state), Math.floor(Date.now() / 1000))
+}
+
 export function getRecentConfigChanges(limit = 200): ConfigChangeLogRow[] {
   // id DESC as a tiebreaker: created_at has 1-second resolution, so two
   // saves in the same second would otherwise sort arbitrarily.
@@ -7802,6 +8066,107 @@ export function resolveApproval(id: string, status: 'approved' | 'rejected' | 't
   `).run(status, now, resolvedBy, telegramMessageId ?? null, id).changes > 0
 }
 
+// AGENTCREATEPR1-1119: the channel-independent decision core. A channel adapter (Slack, the Teams card, later more)
+// verifies on its own who decided, where and on which message, without any agent in the chain; the core then records
+// the decision with the same rules for every channel. The adapters keep their own decision rows (approval_slack_posts,
+// approval_teams_cards) and close them in the same transaction as the core's write.
+
+/** What a channel adapter verified about one decision. */
+export interface ApprovalEvidence {
+  /** The channel whose adapter verified the decision: 'slack', 'teams', ... */
+  channel: string
+  /** How the owner decided there ('reaction', 'reply', 'card'), or the refusal mode that turned it into a rejection. */
+  mode: string
+  /**
+   * The verified ids the audit names in resolved_by, in order (the owner's user id, the deciding message, a refusal
+   * reason). A channel with its own decision row (the Teams card) keeps its ids there and passes none.
+   */
+  trail?: readonly string[]
+}
+
+/** The audit value of a decision: `<channel>_<mode>` and then the trail, colon separated. */
+export function approvalResolvedBy(e: ApprovalEvidence): string {
+  return [`${e.channel}_${e.mode}`, ...(e.trail ?? [])].join(':')
+}
+
+export type ApprovalDecideOutcome = 'decided' | 'not_pending' | 'content_changed' | 'expired'
+
+/**
+ * The core's one write, run INSIDE the caller's transaction. In this order: the request must be pending; when the
+ * adapter showed the owner a content hash, the request must still carry exactly that hash; an approval must come before
+ * the timeout (a rejection may land after it). Only then is the request resolved, and the UPDATE repeats every condition.
+ */
+/**
+ * AGENTCREATEPR2-1119: categories whose approval is bound to content the server stored (agent_create: the spec). Such a
+ * request is approved only when it carries a content hash AND the adapter showed the owner exactly that hash; a missing
+ * hash on either side is never an approval. A rejection needs neither.
+ */
+export const HASH_BOUND_APPROVAL_CATEGORIES: ReadonlySet<string> = new Set(['agent_create'])
+
+function decideApprovalInTx(p: {
+  approvalId: string; status: 'approved' | 'rejected'; resolvedBy: string; expectedContentHash?: string; now: number
+}): ApprovalDecideOutcome {
+  const before = db.prepare('SELECT status, category, content_hash, timeout_at FROM approvals WHERE id = ?').get(p.approvalId) as
+    Pick<Approval, 'status' | 'category' | 'content_hash' | 'timeout_at'> | undefined
+  if (!before || before.status !== 'pending') return 'not_pending'
+  const checksHash = p.expectedContentHash !== undefined
+  // A null is never a hash the owner was shown (a JS caller can still pass one): it matches nothing.
+  if (checksHash && (p.expectedContentHash === null || before.content_hash !== p.expectedContentHash)) return 'content_changed'
+  if (p.status === 'approved' && HASH_BOUND_APPROVAL_CATEGORIES.has(before.category)
+    && (!checksHash || typeof before.content_hash !== 'string' || !before.content_hash)) return 'content_changed'
+  if (p.status === 'approved' && before.timeout_at != null && before.timeout_at <= p.now) return 'expired'
+  const changed = db.prepare(`
+    UPDATE approvals SET status = ?, resolved_at = ?, resolved_by = ?
+    WHERE id = ? AND status = 'pending' AND (? = 0 OR content_hash IS ?) AND (? = 'rejected' OR timeout_at IS NULL OR timeout_at > ?)
+  `).run(p.status, p.now, p.resolvedBy, p.approvalId, checksHash ? 1 : 0, p.expectedContentHash ?? null, p.status, p.now).changes > 0
+  return changed ? 'decided' : 'not_pending'
+}
+
+/**
+ * A category's consumer: what runs after an approval of that category is decided as approved (PR-2: agent_create). It
+ * runs after the transaction committed, at most once per decision; a throw is logged and never undoes the decision.
+ * No category registers one yet: email_send's consumer is still the 30-minute send window on the send path.
+ */
+export type ApprovalConsumer = (approval: Approval) => void
+const approvalConsumers = new Map<string, ApprovalConsumer>()
+
+export function registerApprovalConsumer(category: string, consumer: ApprovalConsumer): void {
+  if (approvalConsumers.has(category)) throw new Error(`approval consumer already registered: ${category}`)
+  approvalConsumers.set(category, consumer)
+}
+
+/** Call only for a decision the core recorded ('decided'); runs the consumer of an approved request's category. */
+function runApprovalConsumer(approvalId: string): void {
+  // The consumer runs after the decision committed (Dani, #2903): inside a caller's transaction a consumer's own write
+  // would commit or roll back with the caller's, and a consumer that creates something must not.
+  if (db.inTransaction) throw new Error('approval consumer called inside a transaction; it runs after the commit')
+  const approval = getApproval(approvalId)
+  if (!approval || approval.status !== 'approved') return
+  const consumer = approvalConsumers.get(approval.category)
+  if (!consumer) return
+  try {
+    consumer(approval)
+  } catch (err) {
+    logger.error({ approvalId, category: approval.category, err: err instanceof Error ? err.message : String(err) }, 'approval consumer failed; the decision stands')
+  }
+}
+
+/**
+ * One decision from a channel adapter that has no decision row of its own, in one transaction, then the category's
+ * consumer. The Slack and Teams adapters call the same core inside their own transactions (decideApprovalFromSlack,
+ * decideApprovalFromTeams).
+ */
+export function decideApproval(p: {
+  approvalId: string; status: 'approved' | 'rejected'; evidence: ApprovalEvidence; expectedContentHash?: string
+}): { outcome: ApprovalDecideOutcome; approval: Approval | undefined } {
+  const outcome = db.transaction(() => decideApprovalInTx({
+    approvalId: p.approvalId, status: p.status, resolvedBy: approvalResolvedBy(p.evidence),
+    expectedContentHash: p.expectedContentHash, now: Math.floor(Date.now() / 1000),
+  }))()
+  if (outcome === 'decided') runApprovalConsumer(p.approvalId)
+  return { outcome, approval: getApproval(p.approvalId) }
+}
+
 // APPROVALSLACK1030 (2): the posted request (approval_slack_posts).
 export interface ApprovalSlackPostRow {
   approval_id: string
@@ -7876,23 +8241,85 @@ export function decideApprovalFromSlack(p: {
   decidedByTs?: string | null; binding?: string | null
 }): { outcome: SlackDecisionOutcome; changed: boolean } {
   const now = Math.floor(Date.now() / 1000)
+  let res: { outcome: SlackDecisionOutcome; changed: boolean }
   try {
-    return db.transaction(() => {
+    res = db.transaction(() => {
       const closed = db.prepare(`
         UPDATE approval_slack_posts SET decided_at = ?, decision = ?, decided_by_ts = ?, binding = ?
         WHERE approval_id = ? AND decided_at IS NULL
       `).run(now, p.decision, p.decidedByTs ?? null, p.binding ?? null, p.approvalId).changes > 0
       if (!closed) return { outcome: 'already_decided' as const, changed: false }
-      const changed = db.prepare(`
-        UPDATE approvals SET status = ?, resolved_at = ?, resolved_by = ?
-        WHERE id = ? AND status = 'pending' AND (? = 'rejected' OR timeout_at IS NULL OR timeout_at > ?)
-      `).run(p.status, now, p.resolvedBy, p.approvalId, p.status, now).changes > 0
-      return { outcome: 'recorded' as const, changed }
+      // The Slack post binds the message text (checked before this call), not the request's content_hash: no hash here.
+      const core = decideApprovalInTx({ approvalId: p.approvalId, status: p.status, resolvedBy: p.resolvedBy, now })
+      return { outcome: 'recorded' as const, changed: core === 'decided' }
     })()
   } catch (err) {
     if (err instanceof Error && /UNIQUE constraint failed/.test(err.message)) return { outcome: 'reply_already_used', changed: false }
     throw err
   }
+  if (res.changed) runApprovalConsumer(p.approvalId)
+  return res
+}
+
+// TEAMSAPPROVECARD1118: the Teams approval card rows (see the table's comment).
+export interface ApprovalTeamsCard {
+  approval_id: string
+  conversation_id: string
+  activity_id: string
+  owner_aad: string
+  content_hash: string
+  nonce_sha256: string
+  card_sha256: string
+  lang: string
+  posted_at: number
+  decided_at: number | null
+  decision: string | null
+  decided_activity_id: string | null
+  decided_by_aad: string | null
+}
+
+export function recordApprovalTeamsCard(p: {
+  approvalId: string; conversationId: string; activityId: string; ownerAad: string; contentHash: string
+  nonceSha256: string; cardSha256: string; lang: string
+}): void {
+  db.prepare(`
+    INSERT INTO approval_teams_cards (approval_id, conversation_id, activity_id, owner_aad, content_hash, nonce_sha256, card_sha256, lang, posted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(p.approvalId, p.conversationId, p.activityId, p.ownerAad, p.contentHash, p.nonceSha256, p.cardSha256, p.lang, Math.floor(Date.now() / 1000))
+}
+
+export function getApprovalTeamsCard(approvalId: string): ApprovalTeamsCard | undefined {
+  return db.prepare('SELECT * FROM approval_teams_cards WHERE approval_id = ?').get(approvalId) as ApprovalTeamsCard | undefined
+}
+
+export type TeamsCardDecisionOutcome = 'decided' | 'card_already_used' | 'not_pending' | 'expired' | 'content_changed'
+
+/**
+ * One owner click on the server-posted Teams card, in ONE transaction: the card row closes once (the click's activity
+ * id and the owner's object id recorded), and the request is resolved only while it is still pending, its content_hash
+ * still the one the card showed, and (for an approval) its timeout not passed. The caller has already checked the
+ * channel token, the tenant, the owner, the card binding and the nonce.
+ */
+export function decideApprovalFromTeams(p: {
+  approvalId: string; status: 'approved' | 'rejected'; activityId: string; ownerAad: string
+}): { outcome: TeamsCardDecisionOutcome; approval: Approval | undefined } {
+  const now = Math.floor(Date.now() / 1000)
+  const res = db.transaction(() => {
+    const card = db.prepare('SELECT content_hash FROM approval_teams_cards WHERE approval_id = ? AND decided_at IS NULL').get(p.approvalId) as { content_hash: string } | undefined
+    if (!card) return { outcome: 'card_already_used' as const, approval: getApproval(p.approvalId) }
+    // The card showed the owner this content_hash: the core decides only while the request still carries it.
+    const outcome: TeamsCardDecisionOutcome = decideApprovalInTx({
+      approvalId: p.approvalId, status: p.status, resolvedBy: approvalResolvedBy({ channel: 'teams', mode: 'card' }),
+      expectedContentHash: card.content_hash, now,
+    })
+    db.prepare(`
+      UPDATE approval_teams_cards SET decided_at = ?, decision = ?, decided_activity_id = ?, decided_by_aad = ?
+      WHERE approval_id = ? AND decided_at IS NULL
+    `).run(now, outcome === 'decided' ? p.status : `${p.status}:${outcome}`, p.activityId, p.ownerAad, p.approvalId)
+    return { outcome, approval: getApproval(p.approvalId) }
+  })()
+  if (res.outcome === 'decided') runApprovalConsumer(p.approvalId)
+  return res
 }
 
 // The CREATE path stamps the owner-notification message id onto the row

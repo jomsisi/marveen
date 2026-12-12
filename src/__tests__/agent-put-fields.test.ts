@@ -24,6 +24,7 @@ describe('checkAgentPutFields', () => {
     expect(checkAgentPutFields('laci', { claudePlan: '' }).ok).toBe(true)
     expect(checkAgentPutFields('laci', { authMode: 'shared' }).ok).toBe(true)
     expect(checkAgentPutFields('laci', { memoryIsolation: true }).ok).toBe(true)
+    expect(checkAgentPutFields('laci', { codeMode: true }).ok).toBe(true)
     expect(checkAgentPutFields('laci', {}).ok).toBe(true)
   })
 
@@ -65,7 +66,7 @@ describe('checkAgentPutFields', () => {
     expect([...AGENT_PUT_WRITABLE_FIELDS]).toEqual([
       'claudeMd', 'soulMd', 'mcpJson', 'model',
       'authMode', 'apiKey', 'claudePlan', 'memoryIsolation',
-      'modelProfile', 'customProvider',
+      'modelProfile', 'customProvider', 'codeMode',
     ])
     expect(AGENT_PUT_WRITABLE_FIELDS).not.toContain('securityProfile')
   })
@@ -191,6 +192,9 @@ describe('checkConfigPutFields', () => {
       'dailyHandoffEnabled', 'dailyHandoffTime',
       // Heavy-job gate restart hold bound (context-guard).
       'heavyJobDeferMaxMinutes',
+      // Periodic and task-close tiers (CTXGUARDTIERS1107), same reason as daily.
+      'periodicHandoffEnabled', 'periodicHandoffMinutes', 'periodicHandoffMinTokens',
+      'taskCloseHandoffEnabled',
     ])
   })
 })

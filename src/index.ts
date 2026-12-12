@@ -13,6 +13,8 @@ import { execFileSync } from 'node:child_process'
 import { runLsof } from './lsof.js'
 import type { Server as HttpServer } from 'node:http'
 import { PROJECT_ROOT, STORE_DIR, PID_FILENAME, WEB_PORT, MAIN_AGENT_ID, RESPAWN_ENABLED, HEARTBEAT_AGENT_ENABLED } from './config.js'
+import { getEffectiveSettingValue } from './settings-store.js'
+import { parseStoreWatchExclude } from './config-registry.js'
 import { ownerAlertChatOverride, resolveOwnerChatId } from './owner-chat.js'
 import { initDatabase, backfillEmbeddings } from './db.js'
 import { runDecaySweep, runDailyDigest } from './memory.js'
@@ -21,10 +23,14 @@ import { DECAY_SWEEP_INTERVAL_MS } from './db.js'
 import { initHeartbeat, stopHeartbeat, ensureHeartbeatWorkerHidden } from './heartbeat.js'
 import { ensureHeartbeatAgent, shouldBootHeartbeatAgent, HEARTBEAT_AGENT_NAME } from './web/heartbeat-agent-scaffold.js'
 import { startAgentProcess } from './web/agent-process.js'
+import { recordDashboardNode } from './web/bash-sandbox.js'
 import { runLogRotationSweep, LOG_ROTATION_SWEEP_MS } from './web/log-rotation.js'
 import { sweepScheduledRunSnapshots } from './web/scheduled-run-snapshot.js'
 import { renameSharedCredentialsIfSafe, fleetTokenBootPass } from './web/claude-credentials-guard.js'
 import { startWebServer } from './web.js'
+import { removeCredentialTmpLeftovers } from './web/agent-package/remote.js'
+import { flushPendingPackageNotices, reapInterruptedPackageInstalls } from './web/agent-package/install.js'
+import { notifyOwner } from './notify.js'
 import { endAllDetachedGroups } from './web/detached-groups.js'
 import { logger } from './logger.js'
 import { startInviteMonitor, stopInviteMonitor } from './web/channel-invites.js'
@@ -35,6 +41,7 @@ import { startSettingsHealth } from './settings-health.js'
 import { noticeNetTargetDrift } from './net-target-notice.js'
 import { AGENTS_BASE_DIR, agentDir, listAgentNames, readFileOr } from './web/agent-config.js'
 import { migrateSenderRoleGates } from './web/sender-role-gate-store.js'
+import { mergeAutonomyConfigAtBoot } from './web/autonomy-config-boot.js'
 import {
   acquirePortLock,
   acquirePidfileLock,
@@ -498,6 +505,34 @@ async function main(): Promise<void> {
   initDatabase()
   logger.info('Adatbazis inicializalva')
 
+  // WDSANDBOXNODE1119: the node this dashboard runs on, for scripts/watchdog.sh (its PATH may not hold it, e.g. nvm).
+  // A failure is only logged: the watchdog then falls back to the node on its PATH, as before.
+  try {
+    if (recordDashboardNode()) logger.info({ node: process.execPath }, 'dashboard node recorded for the watchdog')
+  } catch (err) {
+    logger.warn({ err }, 'dashboard node not recorded; the watchdog uses the node on its PATH')
+  }
+
+  // MIOAGENTINSTALL1114 T3: an atomic write of the agent package credential interrupted between write and rename
+  // leaves its tmp file (holding the token) in the store; nothing else ever removes it.
+  try {
+    const removed = removeCredentialTmpLeftovers()
+    if (removed > 0) logger.info({ removed }, 'agent package credential: interrupted-write leftovers removed')
+  } catch (err) {
+    logger.warn({ err }, 'agent package credential leftover cleanup did not run')
+  }
+
+  // MIOAGENTINSTALL1114 (plan 7.3, M17): an agent package install interrupted by a crash or a kill. Before ANY agent
+  // is walked or started (the heartbeat start below is the first): the unfinished folder is set aside, an orphan or
+  // bad marker is removed or moved aside, and the hidden list the watchdog reads is written (also when it is empty).
+  // acquireLock above made this the only dashboard on this store, so no running install can be in between.
+  try {
+    const reaped = reapInterruptedPackageInstalls()
+    if (reaped.setAside + reaped.removedMarkers + reaped.badMarkers + reaped.blocked > 0) logger.warn({ reaped }, 'agent package installs: interrupted-install cleanup')
+  } catch (err) {
+    logger.error({ err }, 'agent package interrupted-install cleanup did not run')
+  }
+
   // GROMZOGATECONF1030 (c): the sub-agents' sender-role gates move from their own agent-config.json (which the agent
   // can write) into the store, which only the dashboard writes. Once: an existing store file means it is done.
   try {
@@ -505,6 +540,16 @@ async function main(): Promise<void> {
     if (moved) logger.info({ agents: moved }, 'sender-role gates moved to store/agent-sender-role-gates.json (once)')
   } catch (err) {
     logger.error({ err }, 'sender-role gate migration failed')
+  }
+
+  // EMAILMAX3-1115: the autonomy-config seed merge (new categories; email_send ceiling 2 -> 3 only from the
+  // factory 2, the level untouched), the same script update.sh runs. Here it lands on the restart that
+  // brings the new dist. Idempotent; a failure is logged and the config stays as it was.
+  try {
+    const merged = await mergeAutonomyConfigAtBoot()
+    if (merged?.wrote) logger.info({ merge: merged.line }, 'autonomy-config.json merged from the seed')
+  } catch (err) {
+    logger.warn({ err }, 'autonomy-config seed merge did not run; the file is unchanged')
   }
 
   // Backfill embeddings for memories saved before Ollama was available.
@@ -640,7 +685,7 @@ async function main(): Promise<void> {
   startChannelRequestWatcher()
 
   // Store file audit watcher
-  startStoreWatcher()
+  startStoreWatcher({ exclude: parseStoreWatchExclude(String(getEffectiveSettingValue('STORE_WATCH_EXCLUDE'))) })
 
   // ENVRELAXGATE1104 step 2: name the ignored .env security lines, and tell the owner (once per state change) when
   // config-overrides.json turns unreadable.
@@ -650,6 +695,10 @@ async function main(): Promise<void> {
 
   // Web dashboard
   webServer = startWebServer(WEB_PORT)
+
+  // MIOAGENTINSTALL1114 (plan 7.3, N16): the owner notices the cleanup above stored, now that the alert path is up.
+  // A notice file is removed only after its send succeeded; a failed one waits for the next start.
+  void flushPendingPackageNotices(notifyOwner).catch((err) => logger.warn({ err }, 'agent package owner notices were not sent'))
 
   logger.info(`Marveen fut! Dashboard: http://localhost:${WEB_PORT}`)
   logger.info('Telegram kommunikacio: Claude Code Channels kezeli')
