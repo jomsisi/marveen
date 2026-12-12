@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { expandAndValidateConfigDir } from './config-dir-path.js'
+import { CLAUDE_CONFIG_DIR_ALLOWED, expandAndValidateConfigDir, hasParentTraversal } from './config-dir-path.js'
 import { alertChatFormatError, alertChatProviderOf, OWNER_ALERT_CHAT_KEY } from './alert-chat-format.js'
 import { readEnvFile } from './env.js'
 // Single source of truth for settings the dashboard's "Beallitasok" page can
@@ -121,7 +121,43 @@ export function envValueTightens(def: SettingDefinition, envValue: string): bool
   return !def.loosens(String(def.default), envValue)
 }
 
+// Pure parse rule for STORE_WATCH_EXCLUDE. Entries are trimmed; an entry is dropped (never read generously) when it is
+// empty, '.', '..', or contains '/', '\\' or a NUL character.
+export function parseStoreWatchExclude(raw: string | undefined): Set<string> {
+  return new Set(
+    (raw ?? '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(s => s !== '' && s !== '.' && s !== '..' && !/[\/\\\0]/.test(s))
+  )
+}
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+// A Discord id, exactly as the Discord overlay's parseChannelPolicy accepts it (marveen-ext.ts SNOWFLAKE_ID).
+const DISCORD_SNOWFLAKE_RE = /^[0-9]{15,20}$/
+// DISCORD_CHANNEL_POLICY's on/off keys per channel, as the overlay's parseChannelPolicy reads them.
+const DISCORD_CHANNEL_POLICY_FLAGS = ['history', 'autoThread']
+
+// True for an absolute http(s) URL, e.g. "https://marveen.example.com" or "http://localhost:3420/prefix". A value with
+// no scheme ("marveen", "localhost:3420"), another scheme or any whitespace is not one: such a value, glued in front
+// of "/api/...", gives a relative path or a split word instead of an address. Exported for resolveDashboardOrigin
+// (agent-scaffold.ts), so the check on save and the check on use are the same one.
+export function isAbsoluteHttpUrl(v: string): boolean {
+  // The host must follow "//" at once: new URL() alone reads "https:///api" as the host "api".
+  if (!/^https?:\/\/[^/?#]/i.test(v) || /\s/.test(v)) return false
+  try {
+    return new URL(v).hostname !== ''
+  } catch {
+    return false
+  }
+}
+
+// A '' (unset) or an absolute http(s) URL: the two keys the agents' dashboard origin is resolved from.
+function validAbsoluteHttpUrlOrEmpty(v: string): string | null {
+  return v.trim() === '' || isAbsoluteHttpUrl(v)
+    ? null
+    : 'Üres érték vagy teljes http(s) URL szükséges, sémával együtt (pl. https://marveen.example.com vagy http://localhost:3420).'
+}
 
 // A '' (use the default) or a number in [0, 1], e.g. a cosine-similarity threshold.
 function validUnitFraction(v: string): string | null {
@@ -132,7 +168,8 @@ function validUnitFraction(v: string): string | null {
 }
 
 // A '' (nobody) or a comma-separated list of agent names, e.g. "pm,reviewer".
-const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$/
+// Exported for the sub-agent rotation stage (claude-plan-subagent-rotation.ts), which puts a name into a heartbeat line.
+export const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$/
 function validAgentNameList(v: string): string | null {
   const t = v.trim()
   if (t === '') return null
@@ -146,6 +183,29 @@ function validKeepAlive(v: string): string | null {
   if (t === '') return null
   if (/^-?\d+$/.test(t)) return Number.isSafeInteger(Number(t)) ? null : 'Túl nagy szám.'
   return /^-?(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/.test(t) ? null : 'Egész szám (másodperc) vagy időtartam szükséges, pl. 30m, 1h, -1.'
+}
+
+// CLI_INVENTORY_DIRS: comma-separated folders the CLI inventory reads, each
+// holding one tool per subfolder (the Printing Press library layout). Each item
+// is an absolute or ~/ path from the config-dir character set, without a '..'
+// segment. '' (the default) is the empty list: the inventory is off, because it
+// starts the binaries it finds, so the owner turns it on by naming a folder they
+// trust. Returns the list, or null when an item is invalid. Shared by the
+// validator and the inventory route.
+const CLI_INVENTORY_MAX_DIRS = 16
+const CLI_INVENTORY_MAX_DIR_LENGTH = 512
+export function parseCliInventoryDirs(raw: string): string[] | null {
+  const dirs = raw.split(',').map((d) => d.trim()).filter((d) => d !== '')
+  if (dirs.length > CLI_INVENTORY_MAX_DIRS) return null
+  for (const d of dirs) {
+    const rooted = d.startsWith('/') || d.startsWith('~/')
+    if (!rooted || d.length > CLI_INVENTORY_MAX_DIR_LENGTH || !CLAUDE_CONFIG_DIR_ALLOWED.test(d) || hasParentTraversal(d)) return null
+  }
+  return [...new Set(dirs)]
+}
+
+function validCliInventoryDirs(v: string): string | null {
+  return parseCliInventoryDirs(v) ? null : 'Vesszővel elválasztott abszolút vagy ~/ kezdetű mappák kellenek (pl. ~/printing-press/library), legfeljebb 16, szóköz és .. nélkül.'
 }
 
 // OSS_INVENTORY_NOTES_DIRS: comma-separated folder names under each agent
@@ -194,6 +254,25 @@ function validFusionWeight(v: string): string | null {
   const n = Number(t)
   return Number.isFinite(n) && n >= 0 && n <= 10 ? null : '0 és 10 közötti szám szükséges (pl. 0.5).'
 }
+
+// The Claude models an agent / worker setting may pick. Shared by DEFAULT_AGENT_MODEL and
+// MARVEEN_WORKER_MODEL_FAST so the two pickers can never drift apart (WORKERMODELFAST1109).
+export const AGENT_MODEL_CHOICES: readonly string[] = [
+  // Opus 5.5: ONLY the 1M variant is offered (owner decision 2026-09-23, Marveen 28541).
+  'claude-opus-5-5[1m]',
+  'claude-opus-5',
+  'claude-opus-5[1m]',
+  'claude-sonnet-5-5',
+  'claude-sonnet-5',
+  'claude-fable-5',
+  'claude-fable-5-1',
+  'claude-fable-5-2',
+  'claude-opus-4-8[1m]',
+  'claude-haiku-5-5',
+  'claude-haiku-4-5',
+  // Legacy dated id: existing settings and agent packages may still carry it, so it stays accepted.
+  'claude-haiku-4-5-20251001',
+]
 
 export const SETTINGS_REGISTRY: SettingDefinition[] = [
   {
@@ -432,6 +511,7 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     module: 'system',
     secret: false,
     requiresRestart: true,
+    validate: validAbsoluteHttpUrlOrEmpty,
     // NETTARGETENV1104: a network target (where the token, a prompt or memory text goes): owner-gated on the route.
     ownerGated: true,
   },
@@ -443,6 +523,7 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     module: 'system',
     secret: false,
     requiresRestart: true,
+    validate: validAbsoluteHttpUrlOrEmpty,
     // NETTARGETENV1104: a network target (where the token, a prompt or memory text goes): owner-gated on the route.
     ownerGated: true,
   },
@@ -463,6 +544,22 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     module: 'system',
     secret: false,
     requiresRestart: true,
+  },
+  {
+    key: 'CLI_INVENTORY_DIRS',
+    type: 'string',
+    default: '',
+    description: 'A CLI-nyilvántartás (Kapcsolatok > CLI oldal) ezekben a mappákban keresi az eszközöket, almappánként egyet (a Printing Press könyvtár elrendezése): vesszővel elválasztott abszolút vagy ~/ kezdetű útvonalak, pl. ~/printing-press/library. Üres (alapállapot) = a nyilvántartás ki van kapcsolva, semmi nem fut. A leltár az itt talált *-pp-cli fájlokat a dashboard jogával ELINDÍTJA (csak leíró hívás: agent-context vagy --help, időkorláttal, tisztított környezettel), ezért csak olyan mappát adj meg, amelynek a binárisaiban megbízol. A futást (frissítés, elavult leltár újragenerálása) csak a gazda dashboard-munkamenete indítja, más hívó a mentett leltárt kapja. Csak a gazda állíthatja (dashboard-belépéssel), a közös ügynök-token nem, és a .env-ben álló érték nem érvényesül: aki ezt átírja, az dönti el, mit futtat a dashboard. A következő leltár-frissítéskor érvényes, a kikapcsolás azonnal.',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+    validate: validCliInventoryDirs,
+    // This key chooses which binaries the dashboard process STARTS with its own rights, outside the agent hooks'
+    // gates. Any change is treated as loosening (the OWNER_DRIVE_FOLDER form): through the Settings route only the
+    // owner may set or reset it (the shared fleet token gets 403), and the key is overrides-only, so a .env line
+    // that differs from the default never counts (ENVRELAXGATE1104). Not ownerGated: that flag keeps the .env line
+    // working, which is exactly what must not happen here.
+    loosens: (oldValue: string, newValue: string) => oldValue.trim() !== newValue.trim(),
   },
   {
     key: 'OSS_INVENTORY_NOTES_DIRS',
@@ -681,6 +778,18 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     requiresRestart: false,
   },
   {
+    // Quota-gate tiers (src/quota-gate.ts). 0 keeps the gate exactly as it was.
+    key: 'QUOTA_GATE_HARD_AT_PERCENT',
+    type: 'int',
+    default: 0,
+    min: 0,
+    max: 100,
+    description: 'A kvóta-kapu kemény határa (%). 0 = ki: 85%-tól minden háttér-heartbeat áll, mint eddig. Beállítva (pl. 95): 85% és e határ között csak az essential: true jelölésű heartbeatek futnak, a határon és fölötte egy sem. 85 vagy annál kisebb érték mindenkire lejjebb hozza a vonalat (az essential sem fut). A task és command feladatokat nem érinti.',
+    module: 'heartbeat',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
     key: 'HEARTBEAT_AGENT_ENABLED',
     type: 'string',
     // OFF by default, matching config.ts: an unset key resolves to false there
@@ -774,12 +883,28 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     loosens: (oldValue: string, newValue: string) => oldValue.trim() === 'enforce' && newValue.trim() !== 'enforce',
   },
   {
+    // VAULTSZELES826 PR-A: the observation week for sub-agent OWN tokens (AGENT_TOKENS). enforce is the code default and
+    // today's behaviour; audit is set by the owner for the week before the per-secret list exists (Samu 74555).
+    key: 'VAULT_ACL_AGENT_MODE',
+    type: 'string',
+    default: 'enforce',
+    valueSet: ['enforce', 'audit'],
+    description: 'Az al-ügynök SAJÁT tokenjének (AGENT_TOKENS) vault-olvasási szabálya. enforce (alapértelmezés) = csak a store/vault-acl.json-ban neki engedett titkot kapja meg; audit = megfigyelési hét: minden olvasás átmegy és naplózódik azzal, hogy enforce mellett tiltva lenne-e, ebből javasolható a titkonkénti lista (scripts/vault-acl-suggest.mjs). Az SSH-anyag és a vault al-erőforrásai mindkét állásban tiltottak. Az audit lazítás: csak dashboard-belépéssel állítható. Nyom és hozzáférés-szabály, nem elzárás.',
+    module: 'audit',
+    secret: false,
+    requiresRestart: false,
+    loosens: (oldValue: string, newValue: string) => oldValue.trim() !== 'audit' && newValue.trim() === 'audit',
+  },
+  {
     // SKILLAPPROVALOFF1101 (owner, Slack 2026-11-01 22:35): switchable, OFF by default. The scan, the hash binding and
     // an audit line run in both positions; only the hold for the owner's approval is what the switch turns on.
+    // SKILLQUARANTINEDEF1109 (owner, Slack 2026-11-18, "Vevőknél is KI"; overrides Rec0CGYNBMRL0 = A of 2026-11-16):
+    // the default is OFF again, on customer installs too, so the skill factory is not slowed down. The scan, the hash
+    // binding, the audit line and the hold of a strong-shape finding run with the switch off as well.
     key: 'SKILL_QUARANTINE',
     type: 'boolean',
     default: '0',
-    description: 'Skill-karantén. Kikapcsolva (alapértelmezés) az új vagy javított skill (javaslat, generálás, import) azonnal élesedik; a scan, a hash-kötés és az auditsor ilyenkor is lefut, és ha a scan nem tudja a skillt teljesen megmutatni, az nem élesedik, hanem jóváhagyásra vár. Bekapcsolva minden új skill a gazda jóváhagyásáig karanténban vár. Kikapcsolni (lazítás) csak a dashboard-belépéssel lehet.',
+    description: 'Skill-karantén. Bekapcsolva minden új vagy javított skill (javaslat, generálás, import) a gazda jóváhagyásáig karanténban vár. Kikapcsolva (alapértelmezés) azonnal élesedik; a scan, a hash-kötés és az auditsor ilyenkor is lefut, és ha a scan nem tudja a skillt teljesen megmutatni (például mert a találati lista elérte a felső korlátját), vagy erős mintát talál benne (hamisított címke vagy fejléc, utasítás-felülírás, láthatatlan Unicode, letöltött kód futtatása, hosszú kódolt blob), az nem élesedik, hanem jóváhagyásra vár. Kikapcsolni (lazítás) csak a dashboard-belépéssel lehet.',
     module: 'audit',
     secret: false,
     requiresRestart: false,
@@ -794,6 +919,23 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     secret: false,
     requiresRestart: false,
     loosens: (oldValue: string, newValue: string) => ['1', 'true', 'yes', 'on'].includes(oldValue.trim().toLowerCase()) && !['1', 'true', 'yes', 'on'].includes(newValue.trim().toLowerCase()),
+  },
+  // STOREWATCHEXCL1111 review B1: adding a name loosens the audit, so this key is overrides-only (a loosening .env line is ignored).
+  {
+    key: 'STORE_WATCH_EXCLUDE',
+    type: 'string',
+    default: '',
+    description: 'A store/ alatti felső szintű könyvtárak, amelyeket a store-figyelő (az ügynökök által a store/-ban létrehozott fájlok naplója) induláskor nem jár be és nem figyel. Nagy, gyorsan változó futásidejű fákra való: Linuxon a figyelő minden fájlra és könyvtárra külön inotify-figyelést tesz. Csak könyvtárnevek, perjel nélkül, vesszővel elválasztva (pl. build-cache,old-runs). Üresen (alapértelmezés) minden figyelve marad. Egy név felvétele lazítás, mert a kizárt fában létrehozott fájl nem kerül a naplóba: csak dashboard-belépéssel állítható, és a .env-ben álló érték nem érvényesül. A dashboard újraindítása után lép életbe.',
+    module: 'audit',
+    secret: false,
+    requiresRestart: true,
+    validate: (v) => v.split(',').map(s => s.trim()).filter(Boolean).some(s => s === '.' || s === '..' || /[/\\\0]/.test(s))
+      ? 'Csak felső szintű könyvtárnevek, vesszővel elválasztva; perjel, "." és ".." nem lehet.'
+      : null,
+    loosens: (oldValue, newValue) => {
+      const prev = parseStoreWatchExclude(oldValue)
+      return [...parseStoreWatchExclude(newValue)].some((n) => !prev.has(n))
+    },
   },
   // --- Token usage module ---
   {
@@ -997,6 +1139,46 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     loosens: (oldValue: string, newValue: string) => oldValue.trim().toLowerCase() !== 'on' && newValue.trim().toLowerCase() === 'on',
   },
   {
+    // AGENTCREATEPR2-1119: a new way to create an agent (a request the owner approves in a channel), so off by default
+    // and switching it on needs the owner's session.
+    key: 'AGENT_CREATE_VIA_APPROVAL',
+    type: 'string',
+    default: 'off',
+    description: 'Ügynök-létrehozás jóváhagyással (AGENTCREATEPR2-1119): bekapcsolva (on) egy ügynök a közös tokennel is LEADHAT egy ügynök-specifikációt (POST /api/agent-specs); létrehozni nem tud. A szerver ellenőrzi és eltárolja a specifikációt, és jóváhagyást kér a gazdától; a gazdának mutatott szöveget a szerver állítja össze a tárolt specifikációból. Csak a gazda jóváhagyása után, a szerver hozza létre az ügynököt, ugyanazon az úton, mint a dashboardos létrehozás. Titok (bot-token) csak vault-hivatkozásként szerepelhet. Alapból KI.',
+    module: 'agents',
+    secret: false,
+    requiresRestart: false,
+    validate: (v: string) => (['on', 'off'].includes(v.trim().toLowerCase()) ? null : 'on vagy off'),
+    loosens: (oldValue: string, newValue: string) => oldValue.trim().toLowerCase() !== 'on' && newValue.trim().toLowerCase() === 'on',
+  },
+  {
+    // TEAMSAPPROVECARD1118 (Samu D3): one more way to approve, so off by default and switching it on needs the owner.
+    key: 'APPROVAL_TEAMS_CARDS',
+    type: 'string',
+    default: 'off',
+    description: 'Teams-kártyás jóváhagyás (TEAMSAPPROVECARD1118): bekapcsolva (on) a levélküldés (email_send) jóváhagyás-kérése kártyaként megy a gazda Teams 1:1 chatjébe a bottal, Jóváhagyom / Elutasítom gombbal. A kártyát a szerver állítja össze a tárolt borítékból (címzett, másolat, a levél szövege), és a kattintást a szerver maga ellenőrzi (Microsoft által aláírt csatorna-token, a bot tenantja, a gazda azonosítója, az elküldött kártya, egyszeri kód); az ügynök nincs az úton. Csak kifejezett TEAMS_OWNER_AAD_OBJECT_ID mellett, és csak olyan levélre, amelynek borítéka a horgonnyal egyezik; minden más kérés a dashboardon dől el. A Teams-plugin 0.3.2 utáni változata kell hozzá. Alapból KI.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: false,
+    validate: (v: string) => (['on', 'off'].includes(v.trim().toLowerCase()) ? null : 'on vagy off'),
+    loosens: (oldValue: string, newValue: string) => oldValue.trim().toLowerCase() !== 'on' && newValue.trim().toLowerCase() === 'on',
+  },
+  {
+    // TEAMSAPPROVECARD1118 (Samu D2): whose click approves. The plugin allowlist's single entry is an alert target only,
+    // never the approver, so this is explicit, and ANY change needs the owner's session (as SLACK_OWNER_USER_ID).
+    key: 'TEAMS_OWNER_AAD_OBJECT_ID',
+    type: 'string',
+    default: '',
+    description: 'A gazda Microsoft Entra objektum-azonosítója (GUID, pl. 6f1c2d3e-0000-4000-8000-000000000001). Ha a Teams-kártyás jóváhagyás be van kapcsolva, csak az ő kattintása dönt. Üresen a kártyás jóváhagyás nem működik (a döntés a dashboardon marad). A Teams-plugin párosítási listája (allowlist.json) ehhez nem elég: ott a riasztások címzettje áll, nem a jóváhagyóé.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: false,
+    validate: (v: string) => (v.trim() === '' || /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(v.trim())
+      ? null
+      : 'Entra objektum-azonosító (GUID) kell, pl. 6f1c2d3e-0000-4000-8000-000000000001. / An Entra object id (GUID) is required.'),
+    loosens: (oldValue: string, newValue: string) => oldValue.trim().toLowerCase() !== newValue.trim().toLowerCase(),
+  },
+  {
     key: 'SCHEDULED_DELIVERY_CHANNEL',
     type: 'string',
     default: '',
@@ -1101,6 +1283,102 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     requiresRestart: true,
   },
   {
+    // TELEGRAM_REPLY_BUTTONS_MAX_AGE_HOURS (owner request, 2026-11-08): a tap on a button of an old question
+    // delivers nothing. Baked into the plugin source by scripts/patch-telegram-plugin.py at the channel start.
+    key: 'TELEGRAM_REPLY_BUTTONS_MAX_AGE_HOURS',
+    type: 'int',
+    default: 0,
+    min: 0,
+    max: 8760,
+    description: 'Válasz-gombok lejárata órában. Ha be van állítva (például 24), egy ennél régebbi kérdés gombjára koppintás nem jut el az ügynökhöz: a felugró üzenet azt kéri, hogy a választ írd be, és a kérdés gombjai helyére egyetlen „⏱ Lejárt, írd be a választ” gomb kerül. A kor a kérdés elküldési idejétől számít, így a plugin újraindítása után is érvényes. 0 = a gombok nem járnak le (a mai működés). A beállítást a csatorna-indítás a Telegram plugin forrására teszi (scripts/patch-telegram-plugin.py). Alapértelmezés: 0. A módosítás a csatorna következő indításakor lép életbe.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: true,
+  },
+  {
+    // DCEXT1111: Marveen's version of the Discord plugin (vendor/discord-plugin) over the official one. Off puts the
+    // official file back, and with it the official permission relay that asks EVERY paired DM: a loosening.
+    key: 'DISCORD_PLUGIN_EXT',
+    type: 'boolean',
+    default: '1',
+    description: 'A Marveen Discord-kiegészítései (vendor/discord-plugin): válasz-gombok, eszköz-jóváhagyás csak a gazdától (DISCORD_OWNER_USER_ID), a párosított DM-ek újraindítás után is elérhetők, hangüzenet-jelölés, kiesett üzenetek pótlása (DISCORD_BACKFILL), szál nyitása és lapozás a régebbi üzenetek között. Bekapcsolva a csatorna-indítás a Discord plugin forrását a Marveen-változatra cseréli, de csak akkor, ha a telepített plugin pontosan az ismert verzió; egy plugin-frissítés után a hivatalos plugin fut, és a napló egy sorban jelzi. Kikapcsolva a csatorna következő indításakor a hivatalos plugin áll vissza változatlanul. Alapértelmezés: bekapcsolva. A kikapcsoláshoz a gazda kell.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: true,
+    loosens: (oldValue: string, newValue: string) => ['1', 'true', 'yes', 'on'].includes(oldValue.trim().toLowerCase()) && !['1', 'true', 'yes', 'on'].includes(newValue.trim().toLowerCase()),
+  },
+  {
+    // DCEXT1111: the twin of TELEGRAM_OWNER_USER_ID for the Discord permission relay. Never the first of several DMs.
+    key: 'DISCORD_OWNER_USER_ID',
+    type: 'string',
+    default: '',
+    description: 'A gazda Discord-felhasználói azonosítója (17-20 jegyű szám, a bejövő üzenetek user_id mezője): csak ő kapja meg Discordon az eszköz-jóváhagyás kérését, és csak az ő gombja vagy "yes <kód>" válasza dönt. Üresen a fő bot egyetlen párosított DM-je a gazda; ha több DM van párosítva, a rendszer nem találgat: a jóváhagyás-kérés nem megy ki Discordra (a terminálban marad), amíg ezt be nem állítod. Beállítva a dashboard parancsai (/status, /usage...) Discord slash-parancsként is elérhetők, csak a bottal folytatott DM-ben és csak neki (az egyetlen-DM tartalék itt nem számít); Discordról csak az olvasó parancsok futnak. A csatorna következő indításakor lép életbe.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: true,
+    validate: (v: string) => (v.trim() === '' || /^[1-9][0-9]{16,19}$/.test(v.trim())
+      ? null
+      : 'Discord-felhasználói azonosító kell (17-20 jegyű szám). / A Discord user id is required (a 17-20 digit number).'),
+    // who approves a tool from Discord: ANY change needs the owner's session, as TELEGRAM_OWNER_USER_ID
+    loosens: (oldValue: string, newValue: string) => oldValue.trim() !== newValue.trim(),
+  },
+  {
+    key: 'DISCORD_BACKFILL',
+    type: 'boolean',
+    default: '1',
+    description: 'Kiesett Discord-üzenetek pótlása (csak DISCORD_PLUGIN_EXT mellett): ha a Discord plugin állt (újraindulás, kiesés), induláskor a párosított DM-ekből és az engedélyezett csatornákból behozza az azóta jött üzeneteket, csatornánként legfeljebb 50-et és legfeljebb 24 órára visszamenőleg, ugyanazzal a hozzáférés-ellenőrzéssel, "pótolt" jelöléssel. Legfeljebb 10 percenként egyszer fut, így egy újraindulás-hurok sem terheli a Discordot. Alapértelmezés: bekapcsolva. A csatorna következő indításakor lép életbe.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: true,
+  },
+  {
+    // DCEXT1111 B1: per-channel extras for the Discord overlay. Not in access.json: `/discord:access group add`
+    // rewrites a channel's object there. Any change can widen who may talk to the agent: owner only.
+    key: 'DISCORD_CHANNEL_POLICY',
+    type: 'string',
+    default: '',
+    description: 'Discord csatornánkénti kiegészítések (csak DISCORD_PLUGIN_EXT mellett), JSON: {"<csatorna-ID>": {"allowRoles": ["<szerep-ID>", ...], "history": true, "autoThread": true}}. A "history": true (alapból ki) a botnak szóló üzenet elé teszi, amit a csatornában a bot utolsó üzenete óta írtak (legfeljebb 20, csak az írásra jogosultaktól). Az "autoThread": true (alapból ki) a botnak szóló üzenetre szálat nyit, és a válasz abba megy. Ha egy csatornához szerepek vannak megadva, ott az írhat a botnak, aki a csatorna engedélyezett felhasználói között van, VAGY rendelkezik valamelyik szereppel (üres felhasználói lista mellett csak a szerep birtokosai). Az eszköz-jóváhagyás ettől független, az mindig csak a gazdáé. A hibás JSON-t a csatorna-indítás egy sorral jelzi és figyelmen kívül hagyja. A csatorna következő indításakor lép életbe.',
+    module: 'channels',
+    secret: false,
+    requiresRestart: true,
+    validate: (v: string) => {
+      const t = v.trim()
+      if (t === '') return null
+      let o: unknown
+      try {
+        o = JSON.parse(t)
+      } catch {
+        return 'Érvénytelen JSON. / Invalid JSON.'
+      }
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return 'JSON-objektum kell. / A JSON object is required.'
+      // The plugin drops anything that is not a Discord id, and the channel then falls back to the old rule:
+      // say so on save instead (a role NAME is the usual mistake).
+      for (const [ch, v] of Object.entries(o as Record<string, unknown>)) {
+        if (!DISCORD_SNOWFLAKE_RE.test(ch)) return `Nem Discord csatorna-ID: ${JSON.stringify(ch)}. / Not a Discord channel id: ${JSON.stringify(ch)}.`
+        if (!v || typeof v !== 'object' || Array.isArray(v)) return `${ch}: JSON-objektum kell. / ${ch}: a JSON object is required.`
+        // The overlay honours only a literal true and ignores unknown keys: a typo ("histroy") or "true" would
+        // be saved and silently do nothing.
+        for (const [k, flag] of Object.entries(v as Record<string, unknown>)) {
+          if (k === 'allowRoles') continue
+          if (!DISCORD_CHANNEL_POLICY_FLAGS.includes(k)) {
+            return `${ch}: ismeretlen kulcs: ${JSON.stringify(k)} (ismert: allowRoles, ${DISCORD_CHANNEL_POLICY_FLAGS.join(', ')}). / ${ch}: unknown key ${JSON.stringify(k)} (known: allowRoles, ${DISCORD_CHANNEL_POLICY_FLAGS.join(', ')}).`
+          }
+          if (typeof flag !== 'boolean') return `${ch}.${k}: true vagy false kell (idézőjel nélkül). / ${ch}.${k}: true or false is required (no quotes).`
+        }
+        if (!('allowRoles' in v)) continue
+        const roles = (v as { allowRoles: unknown }).allowRoles
+        if (!Array.isArray(roles)) return `${ch}.allowRoles: lista kell. / ${ch}.allowRoles: a list is required.`
+        for (const r of roles) {
+          if (typeof r !== 'string' || !DISCORD_SNOWFLAKE_RE.test(r)) {
+            return `${ch}.allowRoles: nem Discord szerep-ID (a szerep ID-ja kell, nem a neve): ${JSON.stringify(r)}. / ${ch}.allowRoles: not a Discord role id (the role's id, not its name): ${JSON.stringify(r)}.`
+          }
+        }
+      }
+      return null
+    },
+    loosens: (oldValue: string, newValue: string) => oldValue.trim() !== newValue.trim(),
+  },
+  {
     key: 'TELEGRAM_INBOUND_REPLAY_ENABLED',
     type: 'boolean',
     default: '0',
@@ -1158,20 +1436,17 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     module: 'agents',
     secret: false,
     requiresRestart: true,
-    valueSet: [
-      // Opus 5.5: ONLY the 1M variant is offered (owner decision 2026-09-23, Marveen 28541).
-      'claude-opus-5-5[1m]',
-      'claude-opus-5',
-      'claude-opus-5[1m]',
-      'claude-sonnet-5-5',
-      'claude-sonnet-5',
-      'claude-fable-5',
-      'claude-fable-5-1',
-      'claude-fable-5-2',
-      'claude-opus-4-8[1m]',
-      'claude-haiku-5-5',
-      'claude-haiku-4-5-20251001',
-    ],
+    valueSet: [...AGENT_MODEL_CHOICES],
+  },
+  {
+    key: 'MARVEEN_WORKER_MODEL_FAST',
+    type: 'string',
+    default: '',
+    description: 'A GYORS háttér-worker session modellje. Üresen ugyanaz a lánc dönt, mint a lassú workernél, tehát a beállítás nélkül semmi nem változik. A gyors session rövid, társalgási feladatokat kap, azokra elég egy kisebb modell. A CLI-indíthatósági őr erre is lefut. A módosítás a szolgáltatás újraindításakor lép életbe.',
+    module: 'agents',
+    secret: false,
+    requiresRestart: true,
+    valueSet: ['', ...AGENT_MODEL_CHOICES],
   },
   // --- Claude plans module (PR2b/PR2c) ---
   // Gates BOTH POST /api/claude-plans/rotate (returns 409 while off) and the
@@ -1210,6 +1485,17 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
   // numbers. With a healthy active plan it costs nothing, hence default ON;
   // this key is the operator's off switch. Independent of
   // CLAUDE_ROTATION_ENABLED.
+  {
+    key: 'CLAUDE_ROTATION_CHECK_EVERY_MIN',
+    type: 'int',
+    default: 10,
+    min: 1,
+    max: 1440,
+    description: 'Milyen sűrűn ellenőrzi a dashboard a Claude-plan rotációt (percben). Az ellenőrzés a dashboard háttérfolyamatában fut, ügynök-kör nélkül, így egy kimerült fő ügynök is leváltható. Az első ellenőrzés 2 perccel az indulás után jön. Csak bekapcsolt rotációnál (CLAUDE_ROTATION_ENABLED=1) kérdez le bármit.',
+    module: 'claude-plans',
+    secret: false,
+    requiresRestart: true,
+  },
   {
     key: 'CLAUDE_PLAN_USAGE_REFRESH',
     type: 'boolean',

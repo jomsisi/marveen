@@ -130,6 +130,7 @@ vi.mock('../web/active-model.js', () => ({
   readTranscriptTailFromProjectDir: () => null,
   // fork: restart-effect measurement reads the newest transcript NAME
   readNewestTranscriptNameFromProjectDir: () => null,
+  readLastTurnActivityMs: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'marveen-channels' }))
 vi.mock('../notify.js', async () => {
@@ -140,7 +141,9 @@ vi.mock('../notify.js', async () => {
 vi.mock('../db.js', async () => {
   const { vi } = await import('vitest')
   h.createAgentMessage = vi.fn(() => ({ id: 1 }))
-  return { createAgentMessage: (...a: unknown[]) => h.createAgentMessage(...a) }
+  // Card 2e1a5659: the resume send reads pending rows through the drain;
+  // empty here = byte-identical legacy resume, which is what these tests measure.
+  return { createAgentMessage: (...a: unknown[]) => h.createAgentMessage(...a), getPendingMessages: () => [] }
 })
 
 const INITIAL_DELAY_MS = 270_000

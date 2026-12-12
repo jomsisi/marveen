@@ -35,7 +35,10 @@ What it does, in order:
      job; one that still does is logged (finish line scope_stop=leftover) and warned.
   5. Propagates the command's exit code (signal death -> 128 + signo).
   6. Appends start / wait / refuse / finish lines (JSON, one per line) to the
-     log, store/heavy-job-log.jsonl by default.
+     log, store/heavy-job-log.jsonl by default. A capped main-lane job that exited 0
+     gets max_mem_hint (twice its peak, rounded up to 256M, at least 256M) on its
+     finish line and a stderr note, only if that hint lowers the memory floor by at
+     least 256M.
 
 Configuration (environment; a command-line flag wins over its variable):
   HEAVY_JOB_STORE       directory of the lock, the queue and the log
@@ -48,6 +51,7 @@ Configuration (environment; a command-line flag wins over its variable):
   HEAVY_JOB_AGENT       default --agent (fairness tag, see below)
   HEAVY_JOB_OLLAMA_UNLOAD=1  unload idle ollama models once when memory is
                         short at admission (off by default, see below)
+  HEAVY_JOB_SIDE_LANE=1 turn the side lane on (off by default, see below)
 An invalid value is a usage error (64), like the same value as a flag.
 
 The lock fd is NOT inherited by the job: only the gate process holds the lock,
@@ -83,6 +87,10 @@ collapsed, non-printables replaced, at most 100 characters).
 They also carry, as measurement only, MemAvailable at that moment
 ("mem_avail_mb") and the lock holder's live scope memory and cap
 ("holder_mem_mb", "holder_max_mb"; None when unreadable or uncapped).
+A holder that is itself waiting for its memory floor (the job has not started)
+is named as such: "holder_phase": "memory", its floor ("holder_need_mb") and
+cap ("holder_max_mb"), holder_mem_mb 0, and on stderr "the holder's job has not
+started, it is waiting for memory (floor X MB, available Y MB)" (#2832).
 If the queue cannot be used (the ticket cannot be created, the queue directory
 cannot be listed, the lock record that holds the short-lane counter cannot be
 read, or the own ticket vanished and cannot be re-created) the gate fails
@@ -140,6 +148,32 @@ after N seconds is stopped (76). Short lines carry "short": true; a start line
 that passed long tickets carries "passed" (their labels) and "short_streak".
 The queue reads the lock record strictly: one that exists but cannot be read
 is a queue_io_error (74); a malformed counter closes the lane (plain order).
+
+Side lane (OFF unless HEAVY_JOB_SIDE_LANE=1; unset or any other value: no
+candidate, no side lock opened, no "side" ticket field, and the main floor does
+not read the side lock): ONE extra job may run beside the main one, so it is
+NOT exclusive with it. Only a capped call with --max-mem <= SIDE_MAX_MB (1024)
+is a candidate (its ticket carries "side": 1); every other call, including the
+default 2G, is exactly as before. A candidate waits in the same FIFO queue and
+still takes the main lock in its turn; in every round in which it cannot, and
+no OLDER candidate is queued (the side lane is plain arrival order), it tries
+the side lock (<lock>.side, LOCK_NB) and keeps it only if
+  MemAvailable >= max(--min-mb, its cap + the main job's headroom + side reserve)
+where the main job is the scope the lock record names, its headroom is
+memory.max - (memory.current - memory.stat file) (page cache is already in
+MemAvailable and is reclaimed at the cap), and the side reserve is
+max(SIDE_RESERVE_MB (1000), the reserve): what is left for the host with BOTH
+jobs at their caps. Fail closed: an unreadable MemAvailable, a main job
+without a live scope (uncapped, not started yet, still in its memory wait, or
+ended) or an unreadable usage admits nothing to the side lane. The side job
+writes its own record (same format) into the side lock file, leaves the
+short-lane counter alone, and a nested call inside it is verified against that
+record. In return the MAIN lane's floor becomes
+max(--min-mb, cap + reserve + the side job's headroom), the headroom counting
+as SIDE_MAX_MB while the side lock is held but its scope cannot be measured.
+Start lines of side jobs carry "side_lane": true, "beside" (the main job's
+label) and "beside_headroom_mb" (its headroom). Exit codes do not change: a
+candidate that never gets in times out with 73 as before.
 
 Exit codes of the gate itself (the command's own code is passed through):
   64  usage error
@@ -251,6 +285,9 @@ SHORT_MAX_SEC = 300               # --max-sec <= this is a short job
 SHORT_OVERTAKE_MAX = 3            # at most this many short jobs in a row pass a waiting long one
 _POS_RE = re.compile(r"^\d{20}-\d{10}$")
 
+SIDE_MAX_MB = 1024      # side lane: only a job with --max-mem <= this may run beside the main one
+SIDE_RESERVE_MB = 1000  # side lane: left for the host with BOTH jobs at their caps
+
 # Lock, tickets and log are the invoking user's own: created 0600 (queue dir
 # 0700), the lock and the log opened without following a symlink.
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -274,6 +311,29 @@ def meminfo_path():
 
 def lock_path():
     return env_path("HEAVY_JOB_LOCK", os.path.join(store_dir(), ".heavy-job.lock"))
+
+
+def open_lock_file(path):
+    """Open (create) a lock file 0600, never through a symlink; it must be a
+    regular file owned by the caller (an older, wider one is narrowed, as
+    _open_log does). Raises OSError otherwise."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        os.close(fd)
+        raise OSError("not a regular file owned by uid %d" % os.geteuid())
+    if st.st_mode & 0o077:
+        os.fchmod(fd, 0o600)
+    return fd
+
+
+def side_lock_path():
+    return lock_path() + ".side"
+
+
+def side_lane_on():
+    """The side lane is opt-in: HEAVY_JOB_SIDE_LANE=1, nothing else."""
+    return os.environ.get("HEAVY_JOB_SIDE_LANE") == "1"
 
 
 def log_path():
@@ -343,6 +403,20 @@ def log(rec):
         pass
     finally:
         os.close(fd)
+
+
+def cap_hint_mb(peak_mb, cap_mb, min_mb, reserve):
+    """Suggested --max-mem in MB: twice the job's peak, rounded up to 256M (at least 256M),
+    and only if it lowers the memory floor max(min_mb, cap + reserve) by at least 256M
+    (so it is also below the cap). None otherwise: unknown peak, a cap that was not
+    oversized, or a cap whose floor is min_mb anyway.
+    shortcut: one run's peak, sampled every 0.5 s (a spike in the job's last half second
+    can be missed); a job whose memory varies run to run needs the caller's judgement."""
+    if not isinstance(peak_mb, int) or isinstance(peak_mb, bool) or peak_mb <= 0:
+        return None
+    hint = max(256, -(-2 * peak_mb // 256) * 256)
+    # at least one 256M step of floor: a 48 MB drop (2048M cap at the 2500 MB min-mb) is noise
+    return hint if max(min_mb, cap_mb + reserve) - max(min_mb, hint + reserve) >= 256 else None
 
 
 def say(msg):
@@ -549,11 +623,11 @@ def queue_pos(name):
     return name.split(".", 1)[0]
 
 
-def queue_enter(label, agent=None, max_sec=None):
+def queue_enter(label, agent=None, max_sec=None, side=False):
     """Create this process's ticket atomically (write a temp file, then rename).
     The name sorts by arrival: <time_ns, 20 digits>-<pid, 10 digits>.ticket.
     "fair": 1 says this gate knows the deferral and the short-lane rules;
-    "agent" and "max_sec" are written only when given."""
+    "agent", "max_sec" and "side" (side-lane candidate) are written only when given."""
     d = queue_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
     pid = os.getpid()
@@ -567,6 +641,8 @@ def queue_enter(label, agent=None, max_sec=None):
         info["agent"] = agent
     if max_sec is not None:
         info["max_sec"] = max_sec
+    if side:
+        info["side"] = 1
     body = json.dumps(info, ensure_ascii=False)
     write_ticket(path, body)
     return path, body
@@ -709,7 +785,7 @@ def queue_ahead(ticket, my_agent=None, last_agent=None, my_short=False, rec=None
     # our own place counts as waiting too: every waiter must see the same lane
     lane = lane_open(rec or {}, set(entries) | {my_pos})
     my_key = (me_deferred, not (lane and my_short), my_pos)
-    ahead, younger, passed = [], [], []
+    ahead, younger, passed, side = [], [], [], []
     for pos in sorted(entries):
         info = entries[pos]
         if info is None:
@@ -717,7 +793,10 @@ def queue_ahead(ticket, my_agent=None, last_agent=None, my_short=False, rec=None
             # to know the rules: not ahead
             if pos < my_pos:
                 ahead.append("?unreadable")
+                side.append("?unreadable")  # it may be a side-lane candidate too
             continue
+        if pos < my_pos and info.get("side") == 1:
+            side.append(sanitize_label(info.get("label", "?")))
         deferred = is_deferred(info, last_agent)
         label = sanitize_label(info.get("label", "?"))
         if (deferred, not (lane and is_short(info)), pos) < my_key:
@@ -729,11 +808,12 @@ def queue_ahead(ticket, my_agent=None, last_agent=None, my_short=False, rec=None
             passed.append((pos, label))  # an older long ticket we pass in the short lane
     if scan is not None:
         scan["passed"] = passed
+        scan["side_ahead"] = side  # older side-lane candidates: the side lane is FIFO
     return ahead + younger
 
 
 def acquire_in_turn(fd, ticket, ticket_body, deadline, on_first_wait, lp=None, my_agent=None,
-                    my_short=False, scan=None):
+                    my_short=False, scan=None, side=None):
     """FIFO admission: try the non-blocking flock ONLY while no live ticket is
     ahead of ours (this holds for the very first attempt too, so nobody barges
     in when the lock happens to be free). Returns (acquired, labels still ahead).
@@ -741,7 +821,10 @@ def acquire_in_turn(fd, ticket, ticket_body, deadline, on_first_wait, lp=None, m
     fairness rule) and the short-lane counter (see queue_ahead); scan gets the
     last round's record ("rec") and passed tickets ("passed"). Raises
     QueueIOError if the queue or the lock record cannot be used any more (fail
-    closed)."""
+    closed). side = (side lock fd, cap_mb, min_mb, reserve_mb) for a side-lane
+    candidate: while it cannot take the main lock, and no older candidate waits,
+    it tries side_admit every round; scan["side"] is set only on admission (the
+    admission fields), and then the side lock (not the main one) is held."""
     scan = {} if scan is None else scan
     waited = False
     ahead = []
@@ -763,6 +846,11 @@ def acquire_in_turn(fd, ticket, ticket_body, deadline, on_first_wait, lp=None, m
                 return True, []
             except BlockingIOError:
                 pass
+        if side and not scan.get("side_ahead"):
+            admitted = side_admit(side[0], rec, *side[1:])
+            if admitted:
+                scan["side"] = admitted
+                return True, []
         if not waited:
             on_first_wait(ahead)
             waited = True
@@ -828,24 +916,121 @@ def holder_info(rec):
                   "holder_unit": rec.get("unit")}
 
 
+def _record_int(rec, key):
+    v = rec.get(key, "")
+    return int(v) if re.fullmatch(r"\d{1,9}", v) else None
+
+
 def wait_mem_fields(rec):
     """Measurement only: the free memory and the lock holder's
     live scope memory at the moment a lock wait starts or times out, so the log
     shows whether there was headroom while the queue waited (the start line's
     mem_avail_mb is read only AFTER the lock is released). Never decides
-    anything; every unreadable value is None."""
-    out = {"mem_avail_mb": mem_available_mb(), "holder_mem_mb": None, "holder_max_mb": None}
-    unit = rec.get("unit", "")
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", unit or "") or unit == "-":
+    anything; every unreadable value is None.
+    holder_phase (#2832): "memory" while the holder waits for its memory floor
+    with the lock held (its record says phase=memory); then holder_need_mb is
+    that floor, holder_max_mb its cap, and holder_mem_mb is 0: its job has not
+    started, so it has no scope and uses no job memory. "run" for any other
+    holder record (also a phase=memory record whose pid is gone), None when
+    the record has no pid."""
+    out = {"mem_avail_mb": mem_available_mb(), "holder_mem_mb": None, "holder_max_mb": None,
+           "holder_phase": None}
+    pid = _record_int(rec, "pid")
+    if pid:
+        # a record left by a holder that already exited (the record is not
+        # cleared on exit) says nothing about a memory wait
+        waiting = rec.get("phase") == "memory" and pid_alive(pid)
+        out["holder_phase"] = "memory" if waiting else "run"
+    if out["holder_phase"] == "memory":
+        out["holder_need_mb"] = _record_int(rec, "need_mb")
+        out["holder_max_mb"] = _record_int(rec, "max_mb")
+        out["holder_mem_mb"] = 0
         return out
-    _, rel = systemctl("show", "-p", "ControlGroup", "--value", unit + ".scope")
-    cg = own_scope_dir((cgroup_fs().rstrip("/") + rel) if rel.startswith("/") else None, unit)
+    cg = scope_cgroup(rec.get("unit", ""))
     if cg:
         cur = read_int(os.path.join(cg, "memory.current"))
         mx = read_int(os.path.join(cg, "memory.max"))   # "max" (no cap) reads as None
         out["holder_mem_mb"] = cur // (1024 * 1024) if cur is not None else None
         out["holder_max_mb"] = mx // (1024 * 1024) if mx is not None else None
     return out
+
+
+def holder_mem_note(m):
+    """The stderr addition for a holder in its memory wait, or ""."""
+    if m.get("holder_phase") != "memory":
+        return ""
+    fmt = lambda v: ("%d MB" % v) if isinstance(v, int) else "unknown"
+    return ("; the holder's job has not started, it is waiting for memory "
+            "(floor %s, available %s)" % (fmt(m.get("holder_need_mb")), fmt(m.get("mem_avail_mb"))))
+
+
+def scope_cgroup(unit):
+    """The live cgroup dir of the gate scope named in a lock record, or None
+    (no unit, uncapped "-", not created yet, or already collected)."""
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", unit or "") or not unit.startswith(SCOPE_PREFIX):
+        return None
+    _, rel = systemctl("show", "-p", "ControlGroup", "--value", unit + ".scope")
+    return own_scope_dir((cgroup_fs().rstrip("/") + rel) if rel.startswith("/") else None, unit)
+
+
+def scope_headroom_mb(unit):
+    """How much more the scope may still take before its cap, in MB: memory.max
+    minus its non-file usage (memory.current - file of memory.stat; page cache
+    is already counted in MemAvailable and is reclaimed at the cap). None when
+    anything is unreadable or the scope has no cap: the caller must not admit."""
+    cg = scope_cgroup(unit)
+    if not cg:
+        return None
+    cur = read_int(os.path.join(cg, "memory.current"))
+    mx = read_int(os.path.join(cg, "memory.max"))   # "max" (no cap) reads as None
+    file_b = read_key(os.path.join(cg, "memory.stat"), "file")
+    if cur is None or mx is None or file_b is None:
+        return None
+    return max(0, mx - max(0, cur - file_b)) // (1024 * 1024)
+
+
+def side_admit(fd, rec, cap_mb, min_mb, reserve):
+    """Side lane: take the side lock (non-blocking) and keep it only if
+    MemAvailable >= max(min_mb, cap_mb + the main job's headroom + side reserve),
+    the main job being the scope the lock record names. Fail closed: anything
+    unreadable (memory, the main job's scope or its usage) releases the side
+    lock and admits nothing. Returns the log fields on admission, else None."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    avail = mem_available_mb()
+    hr = scope_headroom_mb(rec.get("unit", ""))
+    need = None if hr is None else max(min_mb, cap_mb + hr + max(SIDE_RESERVE_MB, reserve))
+    if avail is None or need is None or avail < need:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    return {"side_lane": True, "mem_avail_mb": avail, "need_mb": need, "beside_headroom_mb": hr,
+            "beside": sanitize_label(rec.get("label", "?"))}
+
+
+def side_headroom_mb():
+    """For the MAIN lane's memory floor: the headroom of a job running in the
+    side lane, 0 when the side lock is free (or was never created). A held side
+    lock whose scope cannot be measured counts as SIDE_MAX_MB, the largest cap
+    the side lane admits (fail closed: wait longer, never admit on a guess)."""
+    try:
+        sfd = os.open(side_lock_path(), os.O_RDONLY | O_NOFOLLOW)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return SIDE_MAX_MB
+    try:
+        try:
+            fcntl.flock(sfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(sfd, fcntl.LOCK_UN)
+            return 0
+        except BlockingIOError:
+            pass
+        hr = scope_headroom_mb(read_record(side_lock_path()).get("unit", ""))
+        return SIDE_MAX_MB if hr is None else min(hr, SIDE_MAX_MB)
+    finally:
+        os.close(sfd)
 
 
 def self_cgroup_parts():
@@ -1001,16 +1186,22 @@ def read_int(path):
         return None
 
 
-def read_oom_kills(cg):
+def read_key(path, key):
+    """The integer value of `key` in a flat-keyed cgroup file (memory.events,
+    memory.stat), None if unreadable or absent."""
     try:
-        with open(os.path.join(cg, "memory.events")) as f:
+        with open(path) as f:
             for line in f:
                 k, _, v = line.partition(" ")
-                if k == "oom_kill":
+                if k == key:
                     return int(v)
     except (OSError, ValueError):
         return None
     return None
+
+
+def read_oom_kills(cg):
+    return read_key(os.path.join(cg, "memory.events"), "oom_kill")
 
 
 def cgroup_fs():
@@ -1189,11 +1380,18 @@ def run_child(argv, env, unit=None, max_sec=None):
     return code, stats
 
 
-def wait_memory(floor_mb, deadline, label):
-    """Wait until MemAvailable >= floor_mb or the deadline. Returns the last
-    reading (None = unreadable). Unloads idle ollama models once when opted in."""
-    avail = mem_available_mb()
+def wait_memory(floor_now, deadline, label, avail=None, on_wait=None):
+    """Wait until MemAvailable >= floor_now() or the deadline (the floor is
+    re-read every round: a side-lane job may start or end meanwhile). Returns
+    (the last reading, None = unreadable; the floor it was compared with).
+    avail: a reading already taken. Unloads idle ollama models once when opted in.
+    on_wait(floor_mb): called when the wait starts and whenever the floor
+    changes during it (the lock record shows the holder's wait, #2832)."""
+    floor_mb = floor_now()
+    avail = mem_available_mb() if avail is None else avail
     if avail is not None and avail < floor_mb:
+        if on_wait:
+            on_wait(floor_mb)
         say("MemAvailable %d MB < required %d MB; waiting up to %ds"
             % (avail, floor_mb, max(0, round(deadline - time.monotonic()))))
         log({"event": "wait", "reason": "memory", "label": label, "mem_avail_mb": avail,
@@ -1207,7 +1405,10 @@ def wait_memory(floor_mb, deadline, label):
         while avail is not None and avail < floor_mb and time.monotonic() < deadline:
             time.sleep(min(poll_sec(), max(0.01, deadline - time.monotonic())))
             avail = mem_available_mb()
-    return avail
+            prev_floor, floor_mb = floor_mb, floor_now()
+            if on_wait and floor_mb != prev_floor:
+                on_wait(floor_mb)
+    return avail, floor_mb
 
 
 def main(argv=None):
@@ -1243,6 +1444,8 @@ def main(argv=None):
     # descendants): the lock must be held and carry our token.
     if os.environ.get("HEAVY_JOB_ACTIVE") == "1":
         ok, why = nested_check(lock_path())
+        if not ok and side_lane_on() and nested_check(side_lock_path())[0]:
+            ok = True  # the outer job runs in the side lane
         if ok:
             log({"event": "nested", "label": label, "cmd": cmd_text})
             try:
@@ -1278,7 +1481,6 @@ def main(argv=None):
             % why_text)
         log(dict({"event": "uncapped", "label": label, "cmd": cmd_text}, **probe_fields))
 
-    floor_mb = max(opts["min_mb"], cap_mb + reserve)
     wait_sec = opts["wait_sec"]
     deadline = time.monotonic() + wait_sec
     t0 = time.monotonic()
@@ -1286,23 +1488,25 @@ def main(argv=None):
     lp = lock_path()
     try:
         os.makedirs(os.path.dirname(lp), exist_ok=True)
-        fd = os.open(lp, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
-            os.close(fd)
-            raise OSError("not a regular file owned by uid %d" % os.geteuid())
-        if st.st_mode & 0o077:
-            os.fchmod(fd, 0o600)   # an older, wider lock is narrowed (as _open_log does)
+        fd = open_lock_file(lp)
     except OSError as e:
         say("REFUSED: cannot open the lock file %s: %s. Not started." % (lp, e))
         log({"event": "refuse", "reason": "lock_io_error", "label": label, "cmd": cmd_text,
              "error": str(e)[:200], "exit": EXIT_LOCK_IO})
         return EXIT_LOCK_IO
+    side_fd = None  # side lane: only an explicitly small, capped job is a candidate
+    if side_lane_on() and scoped and cap_mb <= SIDE_MAX_MB:
+        try:
+            side_fd = open_lock_file(side_lock_path())
+        except OSError:
+            side_fd = None  # no side lock: the main lane only, as before
 
     # 1. global lock, taken in arrival order (FIFO ticket queue in front of it)
     def on_first_wait(ahead):
         holder_rec = read_record(lp)
         text, fields = holder_info(holder_rec)
+        mem = wait_mem_fields(holder_rec)
+        text += holder_mem_note(mem)
         pos = len(ahead) + 1
         if ahead:
             say("queued behind older heavy jobs: queue position %d (ahead: %s); lock record: %s; "
@@ -1316,7 +1520,7 @@ def main(argv=None):
             rec["agent"] = agent
         if my_short:
             rec["short"] = True
-        log(dict(rec, **fields, **wait_mem_fields(holder_rec)))
+        log(dict(rec, **fields, **mem))
 
     state = {"cleanup": False, "pending": None}
 
@@ -1338,11 +1542,12 @@ def main(argv=None):
             old_handlers[s] = signal.signal(s, on_signal)
     try:
         try:
-            ticket, ticket_body = queue_enter(label, agent, max_sec)
+            ticket, ticket_body = queue_enter(label, agent, max_sec, side=side_fd is not None)
         except OSError as e:
             raise QueueIOError("cannot create a ticket in %s: %s" % (queue_dir(), e))
+        side = (side_fd, cap_mb, opts["min_mb"], reserve) if side_fd is not None else None
         got, ahead = acquire_in_turn(fd, ticket, ticket_body, deadline, on_first_wait,
-                                     lp=lp, my_agent=agent, my_short=my_short, scan=scan)
+                                     lp=lp, my_agent=agent, my_short=my_short, scan=scan, side=side)
     except QueueSignal as e:
         caught = e.signo
     except QueueIOError as e:
@@ -1353,6 +1558,9 @@ def main(argv=None):
         queue_leave(ticket)
         for s, h in old_handlers.items():
             signal.signal(s, h)
+    side = scan.get("side") if got else None  # admitted to the side lane: side_fd holds its lock
+    if side_fd is not None and not side:
+        os.close(side_fd)
     caught = caught or state["pending"]
     if caught:
         # killed while queued (e.g. a supervisor's SIGTERM): leave no ticket
@@ -1373,6 +1581,8 @@ def main(argv=None):
     if not got:
         holder_rec = read_record(lp)
         text, fields = holder_info(holder_rec)
+        mem = wait_mem_fields(holder_rec)
+        text += holder_mem_note(mem)
         say("REFUSED: another heavy job held the lock for %ds (%s)%s. Not started. "
             "Retry later." % (wait_sec, text,
                               ("; still behind %d older job(s) in the queue: %s"
@@ -1380,15 +1590,16 @@ def main(argv=None):
         log(dict({"event": "refuse", "reason": "lock_timeout", "label": label, "cmd": cmd_text,
                   "waited_sec": round(time.monotonic() - t0, 1),
                   "queue_pos": len(ahead) + 1, "ahead": ahead,
-                  "exit": EXIT_LOCK_TIMEOUT}, **fields, **wait_mem_fields(holder_rec)))
+                  "exit": EXIT_LOCK_TIMEOUT}, **fields, **mem))
         os.close(fd)
         return EXIT_LOCK_TIMEOUT
     token = secrets.token_hex(16)
     unit = "%s%d-%d" % (SCOPE_PREFIX, int(time.time()), os.getpid())
     # short-lane counter: the previous holder's, carried while this job is
     # not yet admitted; changed only once it passes the memory floor (below)
-    passed, streak = scan.get("passed") or [], None
-    prev = scan.get("rec") or {}
+    # (a side-lane job never holds the main lock: it leaves the counter alone)
+    passed, streak = ([] if side else scan.get("passed") or []), None
+    prev = {} if side else (scan.get("rec") or {})
     carry_tail = ""
     if _POS_RE.match(prev.get("short_passed", "")) and re.fullmatch(r"\d+", prev.get("short_streak", "")):
         carry_tail = " short_streak=%s short_passed=%s" % (prev["short_streak"], prev["short_passed"])
@@ -1405,12 +1616,13 @@ def main(argv=None):
     elif my_short:
         lane_tail = carry_tail  # a short job that passed nobody keeps the count
     since = now_iso()
+    hold_fd = side_fd if side else fd  # the lock this job holds, and its record
 
     def write_record(tail):
         try:
-            os.ftruncate(fd, 0)
+            os.ftruncate(hold_fd, 0)
             # token FIRST, so a reader that stops early can never lose it
-            os.pwrite(fd, ("token=%s pid=%d unit=%s since=%s label=%s%s%s\n"
+            os.pwrite(hold_fd, ("token=%s pid=%d unit=%s since=%s label=%s%s%s\n"
                            % (token, os.getpid(), unit if scoped else "-", since,
                               sanitize_label(label),
                               (" agent=" + agent) if agent else "", tail)).encode(), 0)
@@ -1418,9 +1630,31 @@ def main(argv=None):
             # without the token a nested call cannot be verified; say so, still run capped
             say("warning: cannot write the lock holder record: %s" % e)
 
-    write_record(carry_tail)
+    # the record's tail until this job is admitted: the previous holder's
+    # short-lane counter, unchanged (also during the memory wait below)
+    wait_tail = carry_tail
+    write_record(wait_tail)
 
-    # 2. memory floor (SIGTERM/SIGINT/SIGHUP during this wait: refuse line, 128 + signo)
+    # #2832: a main-lane job waiting for its memory floor holds the lock with
+    # nothing running. The record says so (phase=memory, the floor, the cap),
+    # so a queued job's wait line can name it; admission drops it again.
+    mem_rec = {"written": False}
+
+    def on_mem_wait(floor_mb):
+        mem_rec["written"] = True
+        write_record("%s phase=memory need_mb=%d max_mb=%d" % (wait_tail, floor_mb, cap_mb))
+
+    # 2. memory floor (SIGTERM/SIGINT/SIGHUP during this wait: refuse line, 128 + signo).
+    # Main lane: also the unused cap of a job in the side lane. Side lane:
+    # side_admit already checked its floor while holding the side lock.
+    side_hr = {"mb": 0}  # the side job's headroom in the last main-lane floor
+
+    def floor_now():
+        if side:
+            return side["need_mb"]
+        side_hr["mb"] = side_headroom_mb() if side_lane_on() else 0
+        return max(opts["min_mb"], cap_mb + reserve + side_hr["mb"])
+
     mstate = {"done": False, "pending": None}
 
     def on_mem_signal(signo, _frame):
@@ -1435,7 +1669,9 @@ def main(argv=None):
             mem_handlers[s] = signal.signal(s, on_mem_signal)
     mem_caught = None
     try:
-        avail = wait_memory(floor_mb, deadline, label)
+        avail, floor_mb = wait_memory(floor_now, deadline, label,
+                                      avail=side["mem_avail_mb"] if side else None,
+                                      on_wait=None if side else on_mem_wait)
     except QueueSignal as e:
         mem_caught, avail = e.signo, None
     finally:
@@ -1461,8 +1697,9 @@ def main(argv=None):
         return EXIT_MEM_TIMEOUT
     if avail < floor_mb:
         say("REFUSED: MemAvailable %d MB stayed below the required %d MB for %ds "
-            "(cap %d MB + %d MB reserve, or --min-mb). Not started. Free memory or retry later."
-            % (avail, floor_mb, wait_sec, cap_mb, reserve))
+            "(cap %d MB + %d MB reserve%s, or --min-mb). Not started. Free memory or retry later."
+            % (avail, floor_mb, wait_sec, cap_mb, reserve,
+               (" + %d MB side-lane headroom" % side_hr["mb"]) if side_hr["mb"] else ""))
         log({"event": "refuse", "reason": "memory_timeout", "label": label, "cmd": cmd_text,
              "mem_avail_mb": avail, "need_mb": floor_mb,
              "waited_sec": round(time.monotonic() - t0, 1), "exit": EXIT_MEM_TIMEOUT})
@@ -1470,8 +1707,10 @@ def main(argv=None):
         return EXIT_MEM_TIMEOUT
 
     # 3. run, capped
-    if lane_tail != carry_tail:
-        write_record(lane_tail)  # admitted: now this job counts in the short lane
+    if lane_tail != carry_tail or mem_rec["written"]:
+        # admitted: now this job counts in the short lane, and is no longer
+        # in the memory wait
+        write_record(lane_tail)
     env = dict(os.environ, HEAVY_JOB_ACTIVE="1", HEAVY_JOB_TOKEN=token)
     if scoped:
         argv_run = ["systemd-run", "--user", "--scope", "--collect", "--quiet"] + no_expand_flag() + [
@@ -1499,6 +1738,8 @@ def main(argv=None):
         start_rec["agent"] = agent
     if my_short:
         start_rec["short"] = True
+    if side:
+        start_rec.update(side)  # side_lane, need_mb, beside, beside_headroom_mb
     if streak:
         start_rec["passed"] = [lbl for _, lbl in passed]
         start_rec["short_streak"] = streak
@@ -1526,6 +1767,16 @@ def main(argv=None):
         say("STOPPED: the job was still running after --max-sec %ds and was stopped by the gate "
             "(whole scope); exit %d (the killed job's own code: %s)"
             % (max_sec, EXIT_RUNTIME_LIMIT, stats.get("killed_exit")))
+    # an oversized cap raises the memory floor; a side-lane job's floor is computed differently: no hint
+    hint = None
+    if scoped and code == 0 and not side:
+        hint = cap_hint_mb(stats.get("peak_mb"), cap_mb, opts["min_mb"], reserve)
+    if hint:
+        rec["max_mem_hint"] = "%dM" % hint
+        say("note: the job peaked at %d MB of its %d MB cap; --max-mem %dM is enough next time and "
+            "lowers the memory floor %d -> %d MB"
+            % (stats["peak_mb"], cap_mb, hint, max(opts["min_mb"], cap_mb + reserve),
+               max(opts["min_mb"], hint + reserve)))
     if scoped and code in (137, 143) and not stats.get("forwarded_signals"):
         signame = "SIGKILL" if code == 137 else "SIGTERM"
         rec["stopped_by_signal"] = signame
@@ -1533,6 +1784,8 @@ def main(argv=None):
             "see journalctl --user -u %s.scope" % (signame, unit))
     log(rec)
     os.close(fd)  # releases the flock
+    if side:
+        os.close(side_fd)  # releases the side lock
     return code
 
 
