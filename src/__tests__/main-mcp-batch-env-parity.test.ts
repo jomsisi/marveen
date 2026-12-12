@@ -88,24 +88,28 @@ describe('MCPBATCHENV1212: the MCP startup tuning has one source', () => {
   // after it, so a NEW shell script under scripts/ is ignored by default -- the
   // rule's own comment names this trap, with two measured precedents
   // (dash-api.sh, agent-msg-close.sh were prescribed to every agent while absent
-  // from the repo). Here it would be worse than a missing file: both launchers
-  // fall back, and channels.sh would lose the tuning it has today. A local run
-  // cannot see it (the file exists locally), so the check has to be this one.
-  it('the helper is in the repo, not swallowed by the scripts/*.sh ignore rule', () => {
-    // `git check-ignore -q` (WITHOUT -v) exits 1 for a path that is not ignored;
-    // with -v it exits 0 even on a negation match, so -v is the wrong measure.
-    // Negative control, measured 2026-12-12: a non-allowlisted scripts/*.sh
-    // gives 0 here, so the probe does see the failure mode.
-    const ignored = (rel: string): boolean => {
+  // from the repo). Here the omission would have been worse than a missing file:
+  // both launchers fall back and channels.sh would LOSE the tuning it has today,
+  // while a local test run cannot see it (the file exists locally).
+  //
+  // What is measured is TRACKED-ness, not the ignore rule. Mutant M6 (measured
+  // 2026-12-12) deleted the `!` line and this test stayed green -- correctly:
+  // for an already tracked file .gitignore has no effect, and `git check-ignore`
+  // does not even report tracked paths (rc=1 either way, with and without
+  // --no-index). The ignore line matters at ADD time only; what has to hold from
+  // here on is that the file the launchers depend on is IN the repo.
+  it('the helper is tracked by git, not left as a local-only file', () => {
+    const tracked = (rel: string): boolean => {
       try {
-        execFileSync('git', ['check-ignore', '-q', rel], { cwd: REPO, stdio: 'ignore' })
+        execFileSync('git', ['ls-files', '--error-unmatch', rel], { cwd: REPO, stdio: 'ignore' })
         return true
       } catch {
         return false
       }
     }
-    expect(ignored(HELPER), `${HELPER} is gitignored -- add an \`!\` line to .gitignore`).toBe(false)
-    expect(ignored('scripts/a-nem-letezo-proba.sh'), 'the ignore probe itself measures nothing').toBe(true)
+    expect(tracked(HELPER), `${HELPER} is not in the repo -- both launchers would fall back`).toBe(true)
+    // Negative control: the probe must be able to answer no.
+    expect(tracked('scripts/a-nem-letezo-proba.sh'), 'the tracked-probe itself measures nothing').toBe(false)
   })
 
   it('the helper prints every setting, value-exact', () => {
@@ -147,8 +151,17 @@ describe('MCPBATCHENV1212: the MCP startup tuning has one source', () => {
     for (const [rel, pin] of Object.entries(PINS)) {
       if (!pin.helper) continue
       const src = readFileSync(join(REPO, rel), 'utf8')
-      expect(src, `${rel} does not source ${HELPER}`).toContain(HELPER)
-      expect(src, `${rel} calls no mcp_batch_env`).toMatch(/mcp_batch_env/)
+      // Mutant M2 (measured 2026-12-12) survived a `toContain(HELPER)` here: the
+      // comment above the source line names the helper too, so a file that had
+      // the line DELETED still passed. The assertion has to be the line itself,
+      // on a non-comment line.
+      const code = src
+        .split('\n')
+        .filter((line) => !/^\s*#/.test(line))
+        .join('\n')
+      expect(code, `${rel} has no source line for ${HELPER} (a comment does not count)`)
+        .toMatch(/^\s*\.\s+"\$INSTALL_DIR\/scripts\/mcp-batch-env\.sh"/m)
+      expect(code, `${rel} never calls mcp_batch_env outside comments`).toMatch(/mcp_batch_env/)
       // The anti-copy check: the real value must not be spelled out here. Only
       // the fallback may name a setting, and it may not name the batch size.
       expect(src, `${rel} still spells out the batch size`).not.toMatch(/MCP_SERVER_CONNECTION_BATCH_SIZE\s*=\s*\d/)
