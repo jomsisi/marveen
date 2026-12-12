@@ -82,6 +82,17 @@ CASES = [
      "ez " + ONE + " hianyzo betu esete", 0),
     ("clean Hungarian is SENT",
      "Teljesen rendes magyar szoveg, arvizturo tukorfurogep", 0),
+    # THE NEIGHBOUR CONDITION CANNOT BE MEASURED ON THIS PATH, and the reason is
+    # worth recording. This arm does not inspect the prose: _ia_payload joins
+    # EVERY string VALUE of the JSON envelope with newlines, so `from_agent` and
+    # `to_agent` ("sanyiba", "boss") stand next to the content as Latin words.
+    # A message whose content is ONLY the foreign word is therefore still
+    # refused here -- the envelope supplies the neighbour. (A first version of
+    # this case expected exit 0; the EXPECTATION was wrong, not the code.) The
+    # condition is measured on the raw-text path instead, in
+    # scripts/__tests__/agent-msg-homoglyph.test.sh.
+    ("content that is ONLY the foreign word is still blocked (the envelope gives the neighbour)",
+     LONE, 2),
     # Unit notation stays neutral on this path too (HOMOGLYPHMICRO924).
     ("unit notation is SENT (micro sign, superscript)",
      "a keses 40 " + chr(0xB5) + "s volt, a terfogat 5 cm" + chr(0xB3), 0),

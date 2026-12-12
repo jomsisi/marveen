@@ -294,6 +294,18 @@ ONE="$(python3 -c 'print(chr(0x430))')"
 ENVX= send "ez ${ONE} hianyzo betu esete"
 ok "a ONE-letter non-Latin word passes -- documented blind spot, not an oversight" \
    "$([ "$RC" = "0" ] && [ "$CALLED" = "yes" ] && echo 0 || echo 1)" "rc=$RC curl-called=$CALLED err: $ERR"
+# THE NEIGHBOUR CONDITION, and this is the ONLY shape that reaches it. In the
+# measured corpus an isolated non-Latin word ALWAYS had a Latin neighbour (the
+# two variants scored identically, 83/20), so a mutant that deletes the
+# condition survives every other case in both suites. A message that is ONLY
+# the foreign word separates them: with the condition it is a quote and passes;
+# without it the gate would refuse a text that holds no Latin word at all to
+# contaminate. It cannot be measured on the hook path, where the inspected text
+# is the JSON envelope and `from_agent`/`to_agent` supply the neighbour.
+ENVX= send "$LONE"
+ok "a message that is ONLY the foreign word is SENT (nothing Latin to contaminate)" \
+   "$([ "$RC" = "0" ] && [ "$CALLED" = "yes" ] && echo 0 || echo 1)" "rc=$RC curl-called=$CALLED err: $ERR"
+
 # AND THE DEFAULT ROUTE, which is what the card's harm actually travelled: here
 # the gate WARNS and the message GOES OUT (fork policy, 2026-09-02). So this
 # change does not PREVENT the recorded harm on the everyday route -- it tells
