@@ -195,6 +195,28 @@ scripts/*.py
 !scripts/memory-link-audit.py
 !scripts/usage-collect.py
 !scripts/watchdog-inbound-prober.py
+# KOR-ESZKOZOK (sanyiba, 2026-12-12). A napi kor sajat mero-eszkozei. Addig az
+# `agents/sanyiba/` alatt eltek, ami KONYVTAR-minta szerint ignoralt (29. sor), es
+# egy `!` negacio ott SOSEM tuzel, mert a git az ignoralt konyvtarba nem megy be --
+# ezt a csapdat ez a fajl maga dokumentalja harom sorral a 29. sor alatt
+# (CLAUDEIGN820). Itt a minta FAJL-szintu, tehat a negacio mukodik.
+# NEVENKENT, nem `!scripts/kor-*.py`-kent: a fenti fail-closed terv (182-184. sor)
+# epp azt koveteli meg, hogy a kovetesre szant szkript LATHATO dontes legyen a
+# diffben. Egy helyettesito karakter az egesz `kor-` nevteret kinyitna.
+!scripts/kor-bare-szegmens-tortenet.py
+!scripts/kor-hol-merheto-detektor-kontroll.py
+!scripts/kor-hol-merheto-felszinre.py
+!scripts/kor-homoglif-szures.py
+!scripts/kor-homoglif-tiszta-nemlatin-fp-meres.py
+!scripts/kor-kanonikus-sor-olvaso.py
+!scripts/kor-komment-elomeres.py
+!scripts/kor-lejart-idk.py
+!scripts/kor-sajat-vallalas-mas-tablajan.py
+!scripts/kor-termekfoto-lista-sodrodas.py
+!scripts/kor-var-cimzett-atvezetes.py
+!scripts/kor-var-kanonikus-cimzett.py
+!scripts/kor-var-sanyiba-idegen-kartyan.py
+!scripts/kor-var-zsolt-lista.py
 !scripts/watchdog-userbot-login.py
 #
 # ES A NAPI OR-LANC OT SZKRIPTJE (2026-10-05, Zsolt jovahagyasa, Telegram 4524).

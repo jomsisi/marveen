@@ -9,7 +9,7 @@ import { logger } from '../logger.js'
 import { launchableInstallDefaultSync, launchableDistributionDefaultSync } from './default-model-guard.js'
 import { measureClaudeCliVersionSync } from './claude-cli-version.js'
 import { CLAUDE_MODEL_MIN_CLI, baseModelId, isModelUnsupportedByCli } from '../claude-cli-support.js'
-import { MAIN_AGENT_ID, PROJECT_ROOT, DEFAULT_AGENT_MODEL, DEFAULT_AGENT_MODEL_IS_DISTRIBUTION, WORKER_AUTOUPDATE } from '../config.js'
+import { MAIN_AGENT_ID, PROJECT_ROOT, DEFAULT_AGENT_MODEL, DEFAULT_AGENT_MODEL_IS_DISTRIBUTION, WORKER_AUTOUPDATE, WORKER_MODEL_FAST } from '../config.js'
 import {
   capturePane,
   isSessionReadyForPrompt,
@@ -76,7 +76,7 @@ const WORKER_MODEL_OVERRIDE = process.env.MARVEEN_WORKER_MODEL ?? null
 // The decision now carries `unlaunchable` for an explicit value the measured
 // CLI cannot run (fail-open: an unmeasured CLI flags nothing; a custom-provider
 // model is not a Claude model and is not checked).
-export type WorkerModelSourceLabel = 'env:MARVEEN_WORKER_MODEL' | 'custom-provider' | 'env:DEFAULT_AGENT_MODEL' | 'default'
+export type WorkerModelSourceLabel = 'env:MARVEEN_WORKER_MODEL' | 'env:MARVEEN_WORKER_MODEL_FAST' | 'custom-provider' | 'env:DEFAULT_AGENT_MODEL' | 'default'
 export interface WorkerModelDecision {
   model: string
   source: WorkerModelSourceLabel
@@ -92,6 +92,8 @@ export interface WorkerModelDecision {
 export interface WorkerModelInputs {
   /** MARVEEN_WORKER_MODEL, or null. */
   override: string | null
+  /** Source label for `override` (the fast session's own model reports its own key). */
+  overrideSource?: WorkerModelSourceLabel
   /** The main agent's custom-provider model, or null when none is configured. */
   customProviderModel: string | null
   /** DEFAULT_AGENT_MODEL as resolved by config. */
@@ -123,16 +125,37 @@ export function resolveWorkerModel(i: WorkerModelInputs): WorkerModelDecision {
     const fallback = isModelUnsupportedByCli(candidate, installed) ? null : candidate
     return { model: fallback ?? model, source, unlaunchable: { requested: model, minCli: req.minCli, installedCli: installed, fallback } }
   }
-  if (i.override) return explicit(i.override, 'env:MARVEEN_WORKER_MODEL')
+  if (i.override) return explicit(i.override, i.overrideSource ?? 'env:MARVEEN_WORKER_MODEL')
   if (i.customProviderModel) return { model: i.customProviderModel, source: 'custom-provider', unlaunchable: null }
   if (!i.defaultIsDistribution) return explicit(i.configuredDefault, 'env:DEFAULT_AGENT_MODEL')
   return { model: i.launchableDefault(), source: 'default', unlaunchable: null }
 }
 
+// WORKERMODELFAST1109: the fast session's own model. Order: the process env (a
+// systemd `Environment=`), then the config value (.env / dashboard settings). With
+// neither, null: the fast session walks the same chain as the slow one
+// (resolveWorkerModel), so an install that does not set it behaves exactly as before.
+// The config step is deliberate: as noted above, a MARVEEN_WORKER_MODEL line in .env
+// is silently ignored, and that trap is not worth building a second time. The value
+// becomes resolveWorkerModel's override, so the CLI launchability guard
+// (WORKERMODEL1773) runs on the fast model too.
+const WORKER_MODEL_FAST_OVERRIDE: string | null =
+  process.env.MARVEEN_WORKER_MODEL_FAST || WORKER_MODEL_FAST || null
+
 // How long to wait for a freshly launched worker to reach an idle prompt.
 const WORKER_BOOT_TIMEOUT_MS = 90_000
 // Poll cadence while waiting for the <reqid>.done sentinel.
 const CAPTURE_POLL_MS = 1_500
+// How often to re-check the pane while waiting for /clear to return an idle prompt.
+const CLEAR_READY_POLL_MS = 400
+// Total budget for that pane-state wait before failing open (delivery must go out).
+const CLEAR_READY_BUDGET_MS = 8_000
+// Settle before the FIRST readiness poll after Enter. Until the TUI actually reads
+// the queued Enter, the pane still shows the pre-/clear idle prompt (the R1 review
+// corner: both confirm captures can land in that stale window), so the first poll
+// must not end before the old fixed 0.5s sleep would have -- delivery is never
+// earlier than the pre-change code in any path, and strictly later in the corner.
+const CLEAR_READY_SETTLE_MS = 500
 // Channel plugins to force-disable in the worker's isolated settings.json.
 const WORKER_DISABLED_PLUGINS = ['telegram', 'slack-channel']
 // ~/.claude entries NOT symlinked into the isolated config dir:
@@ -161,16 +184,20 @@ const WORKER_CONFIG_SKIP = new Set(['settings.json', 'CLAUDE.md', '.claude.json'
 export interface WorkerCtx {
   readonly session: string
   readonly home: string
+  /** An explicit model for this session (fast vs slow), or null: then the shared
+   *  chain decides (MARVEEN_WORKER_MODEL > custom provider > default). */
+  readonly modelOverride: string | null
   readonly configDir: string
   readonly scratchDir: string
   chain: Promise<unknown>
   lastStuckAlert: number
 }
 
-export function makeWorkerCtx(session: string, homeDir: string): WorkerCtx {
+export function makeWorkerCtx(session: string, homeDir: string, modelOverride: string | null = null): WorkerCtx {
   return {
     session,
     home: homeDir,
+    modelOverride,
     configDir: join(homeDir, '.claude-config'),
     scratchDir: join(homeDir, 'scratch'),
     chain: Promise.resolve() as Promise<unknown>,
@@ -271,6 +298,7 @@ const ctxSlow = makeWorkerCtx(
 const ctxFast = makeWorkerCtx(
   process.env.MARVEEN_WORKER_SESSION_FAST || `${MAIN_AGENT_ID}-worker-fast`,
   process.env.MARVEEN_WORKER_DIR_FAST || workerHomeFor(MAIN_AGENT_ID, 'fast'),
+  WORKER_MODEL_FAST_OVERRIDE,
 )
 
 // --- Message priority routing -------------------------------------------------
@@ -475,7 +503,7 @@ export function withFleetFreezeGate(settings: WorkerSettings): WorkerSettings {
   const hooks = (settings.hooks && typeof settings.hooks === 'object' && !Array.isArray(settings.hooks) ? settings.hooks : {}) as Record<string, unknown>
   const pre = (Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : []) as unknown[]
   const preToolUse = [
-    { matcher: '*', hooks: [{ type: 'command', command: WORKER_FREEZE_GATE_CMD, timeout: 5 }] },
+    { matcher: '*', hooks: [{ type: 'command', command: WORKER_FREEZE_GATE_CMD, timeout: 15 }] },
     ...pre.filter((e) => !JSON.stringify(e).includes('fleet-freeze-gate.sh')),
   ]
   return { ...settings, hooks: { ...hooks, PreToolUse: preToolUse } }
@@ -882,10 +910,16 @@ function startWorkerSessionFor(ctx: WorkerCtx): void {
       logger.warn({ err }, 'agent-worker: could not resolve main-agent custom provider; falling back to default model')
     }
   }
+  // WORKERMODELFAST1109: the fast session may carry its own model (MARVEEN_WORKER_MODEL_FAST).
+  // It is an explicit Claude model like MARVEEN_WORKER_MODEL, so the main agent's
+  // custom provider (model AND endpoint env) must not ride along with it.
+  const override = ctx.modelOverride ?? WORKER_MODEL_OVERRIDE
+  if (ctx.modelOverride) { customEnvPrefix = ''; customProviderModel = null }
   // DEFAULTCLIGUARD927 keeps guarding the shipped default inside; WORKERMODEL1773
   // flags an explicit value the measured CLI cannot run.
   const decision = resolveWorkerModel({
-    override: WORKER_MODEL_OVERRIDE,
+    override,
+    overrideSource: ctx.modelOverride ? 'env:MARVEEN_WORKER_MODEL_FAST' : 'env:MARVEEN_WORKER_MODEL',
     customProviderModel,
     configuredDefault: DEFAULT_AGENT_MODEL,
     defaultIsDistribution: DEFAULT_AGENT_MODEL_IS_DISTRIBUTION,
@@ -1118,12 +1152,29 @@ function restartWorkerSession(ctx: WorkerCtx): void {
 }
 
 // Reset context between requests so unrelated one-shots never share/grow context.
-function clearWorkerContext(ctx: WorkerCtx): void {
+async function clearWorkerContext(ctx: WorkerCtx): Promise<void> {
   try {
     execFileSync(TMUX, ['send-keys', '-t', exactTmuxTarget(ctx.session), '-l', '/clear'], { timeout: 5000 })
     execFileSync('/bin/sleep', ['0.2'], { timeout: 2000 })
     execFileSync(TMUX, ['send-keys', '-t', exactTmuxTarget(ctx.session), 'Enter'], { timeout: 5000 })
-    execFileSync('/bin/sleep', ['0.5'], { timeout: 2000 })
+    // Typed-ahead floor (R1 review corner): see CLEAR_READY_SETTLE_MS. The pane can
+    // still show the pre-/clear idle prompt until the TUI reads the Enter, so the
+    // first readiness poll runs only after the old fixed-sleep floor has passed.
+    // Async on purpose: these waits are up to the 8s budget long, and a synchronous
+    // /bin/sleep here would block the dashboard event loop (42b085b3).
+    await sleepMs(CLEAR_READY_SETTLE_MS)
+    // Loaded TUIs can take ~3.5s to process /clear (0038ce9c), so poll the pane
+    // state instead of sleeping a fixed time. Fail open past the budget: a dispatch
+    // must deliver, the request is never dropped here (the exhaustion is logged).
+    const clearDeadline = Date.now() + CLEAR_READY_BUDGET_MS
+    let clearReady = false
+    while (Date.now() < clearDeadline) {
+      if (await isSessionReadyForPrompt(ctx.session)) { clearReady = true; break }
+      await sleepMs(CLEAR_READY_POLL_MS)
+    }
+    if (!clearReady) {
+      logger.warn({ session: ctx.session }, 'agent-worker: /clear did not return an idle prompt within budget (continuing)')
+    }
   } catch (err) {
     logger.warn({ err }, 'agent-worker: /clear failed (continuing)')
   }
@@ -1155,6 +1206,11 @@ async function runWorkerAttempt(ctx: WorkerCtx, message: string, timeoutMs: numb
   const reqId = nextReqId()
   const outPath = join(ctx.scratchDir, `${reqId}.out`)
   const donePath = join(ctx.scratchDir, `${reqId}.done`)
+  // The whole request closes on the .done sentinel appearing in scratchDir; if
+  // that dir is missing (worker home wiped while the tmux session stayed up),
+  // the worker cannot ever write it and the request is silently lost to a
+  // timeout. Idempotent no-op when the dir is already there.
+  try { mkdirSync(ctx.scratchDir, { recursive: true }) } catch { /* best effort */ }
   for (const p of [outPath, donePath]) { try { rmSync(p, { force: true }) } catch { /* none */ } }
 
   // PANEWRITERS805: /clear + prompt-send is ONE atomic delivery. Unlocked, the
@@ -1163,7 +1219,7 @@ async function runWorkerAttempt(ctx: WorkerCtx, message: string, timeoutMs: numb
   // cleared context ahead of ours. Deliver mode (not recover): a dispatch must
   // deliver; on a wedged holder we fail open past the budget, logged.
   const sendRes = await withSessionSendLock(ctx.session, null, 'deliver', async () => {
-    clearWorkerContext(ctx)
+    await clearWorkerContext(ctx)
     await sendPromptToSession(ctx.session, buildWorkerPrompt(message, outPath, donePath), null, { lockMode: 'held' })
   })
   if (sendRes.failedOpen) {

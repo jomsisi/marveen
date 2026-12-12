@@ -15,17 +15,20 @@
  * "mehet" / "nem" decides too (the rules: src/approval-slack.ts). That switch also lets a request whose content is only
  * the requesting agent's description take the Slack path: the owner accepted that risk (the PR's residual-risk list).
  * Never on the reply path: the standing categories (a decision there is permanent and its hash names an address the DM
- * does not show), data_delete, and an email_send without a verifiable envelope.
+ * does not show), data_delete, update_rebase (AUTOUPDATEDIVERG1110, Dani 74994: the owner approves it on the dashboard,
+ * against the server's own plan, never on the requesting agent's description), and an email_send without a verifiable
+ * envelope.
  */
 import { recordApprovalSlackPost, pendingApprovalSlackPosts, markApprovalSlackPostChecked, decideApprovalFromSlack, setApprovalSlackNotice,
-  STANDING_DECISION_CATEGORIES, type Approval } from '../db.js'
+  STANDING_DECISION_CATEGORIES, approvalResolvedBy, type Approval, type ApprovalEvidence } from '../db.js'
 import { logger } from '../logger.js'
 import { verifiedEnvelope, envelopeText } from '../approval-envelope.js'
 import { postApprovalPrompt, sweepOnce, slackCaller, type SlackCall, type ApprovalSlackPost, type Verdict, type ApprovalLang } from '../approval-slack.js'
 import { OWNER_TEXT, formatDecisionTime } from './approval-texts.js'
+import { UPDATE_REBASE_CATEGORY } from '../update-rebase-plan.js'
 
 /** Categories the typed reply never decides (see the header). */
-export const REPLY_EXCLUDED_CATEGORIES: ReadonlySet<string> = new Set([...STANDING_DECISION_CATEGORIES, 'data_delete'])
+export const REPLY_EXCLUDED_CATEGORIES: ReadonlySet<string> = new Set([...STANDING_DECISION_CATEGORIES, 'data_delete', UPDATE_REBASE_CATEGORY])
 
 const USER_ID_RX = /^[UW][A-Z0-9]{6,}$/
 
@@ -166,14 +169,16 @@ export async function decide(call: SlackCall, post: ApprovalSlackPost, v: Exclud
   const via = v.kind === 'refused' ? undefined : v.via
   const label = v.kind === 'refused' ? `refused:${v.reason}` : via ? `${v.kind}:reply` : v.kind
   const status = v.kind === 'approved' ? 'approved' : 'rejected'
-  const refusedPrefix = post.replyMode === true ? 'slack_refused' : 'slack_reaction_refused'
-  const by = v.kind === 'refused' ? `${refusedPrefix}:${v.reason}` : via ? `slack_reply:${v.userId}:${via.ts}` : `slack_reaction:${v.userId}`
-  const res = decideApprovalFromSlack({ approvalId: post.approvalId, decision: label, status, resolvedBy: by, decidedByTs: via?.ts ?? null, binding: via?.binding ?? null })
+  // AGENTCREATEPR1-1119: the evidence this adapter verified, in the core's audit form (slack_<mode>:<ids>).
+  const refusedMode = post.replyMode === true ? 'refused' : 'reaction_refused'
+  const evidence: ApprovalEvidence = v.kind === 'refused' ? { channel: 'slack', mode: refusedMode, trail: [v.reason] }
+    : via ? { channel: 'slack', mode: 'reply', trail: [v.userId, via.ts] } : { channel: 'slack', mode: 'reaction', trail: [v.userId] }
+  const res = decideApprovalFromSlack({ approvalId: post.approvalId, decision: label, status, resolvedBy: approvalResolvedBy(evidence), decidedByTs: via?.ts ?? null, binding: via?.binding ?? null })
   if (res.outcome === 'reply_already_used') {
     // One owner message decides one request; the same ts on a second request is an anomaly: close it as a rejection.
     logger.warn({ approvalId: post.approvalId, ts: via?.ts }, 'approval Slack reply REFUSED: that owner message already decided another request')
     alert(OWNER_TEXT[postLang(post)].alertReplyUsed(post.approvalId))
-    decideApprovalFromSlack({ approvalId: post.approvalId, decision: 'refused:reply_already_used', status: 'rejected', resolvedBy: `${refusedPrefix}:reply_already_used` })
+    decideApprovalFromSlack({ approvalId: post.approvalId, decision: 'refused:reply_already_used', status: 'rejected', resolvedBy: approvalResolvedBy({ channel: 'slack', mode: refusedMode, trail: ['reply_already_used'] }) })
     return
   }
   if (res.outcome === 'already_decided') {
